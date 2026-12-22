@@ -127,6 +127,9 @@ export function useResonanceLab(host: HostAdapter) {
 
 	// ── Controls ─────────────────────────────────────────────────────────────────
 	const accelItems = computed(() => findAccelerometers(host.model()));
+	/** Changes only when the list itself does. `accelItems` is rebuilt whenever an accelerometer's run
+	 *  counter moves, i.e. after every capture - watch this where re-running means re-reading files. */
+	const accelSignature = computed(() => JSON.stringify(accelItems.value));
 	const selectedAccel = ref<AccelerometerRef | null>(null);
 	/** True while a "check sampling rate" probe is recording (a fraction of a second, no motion). */
 	const rateProbing = ref(false);
@@ -325,6 +328,10 @@ export function useResonanceLab(host: HostAdapter) {
 		td.group === "goal" && (td.id !== "motortune" || motorTuneSupported.value)));
 	const diagTasks = computed(() => TASKS.filter((td) => td.group === "diag"));
 	const activeTask = computed(() => TASKS.find((td) => td.id === method.value) ?? TASKS[0]);
+	/** The task rail as one list, for the dropdown that replaces it on narrow screens. */
+	const taskItems = computed(() => [...goalTasks.value, ...diagTasks.value].map((td) => ({
+		title: t(`tasks.${td.id}.title`), value: td.id,
+	})));
 	const taskAxisNote = computed(() => (activeTask.value.usesAxis ? "" : t(`tasks.${method.value}.axisNote`)));
 
 	function selectTask(id: Method): void {
@@ -1673,7 +1680,7 @@ export function useResonanceLab(host: HostAdapter) {
 					programDir: effectiveProgramDir.value, ...axisLimits(selectedAxis.value),
 					restoreShaper: currentShaperState(), activationCode, activationSlot,
 				}));
-				finish(parse(await raceCancellable(downloadCapture(io, run))), `${selectedAxis.value} · ${adv.value.exciteFreq} Hz`);
+				finish(await parse(await raceCancellable(downloadCapture(io, run))), `${selectedAxis.value} · ${adv.value.exciteFreq} Hz`);
 			} else if (method.value === "axescheck") {
 				// Measure the RAW mounting. Any orientation already configured in M955 makes the chip report
 				// machine-aligned axes, so without this we'd solve a correction on top of the existing one —
@@ -2075,7 +2082,7 @@ export function useResonanceLab(host: HostAdapter) {
 				// overlay them and list a per-axis suggestion (RRF applies one shaper machine-wide).
 				const axes = selectedAxes.value.length ? selectedAxes.value : [selectedAxis.value];
 				const restoreShaper = currentShaperState();
-				const collected: Array<{ axis: string } & ReturnType<typeof parse>> = [];
+				const collected: Array<{ axis: string } & Awaited<ReturnType<typeof parse>>> = [];
 				for (const ax of axes) {
 					const run = await raceCancellable(runSweepCapture(io, {
 						accelerometer: accel, axis: ax, center: centerOf(ax),
@@ -2083,7 +2090,7 @@ export function useResonanceLab(host: HostAdapter) {
 						expectedSampleRate: sampleRate, programDir: effectiveProgramDir.value, ...axisLimits(ax),
 						restoreShaper, activationCode, activationSlot,
 					}));
-					collected.push({ axis: ax, ...parse(await raceCancellable(downloadCapture(io, run)), { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq }) });
+					collected.push({ axis: ax, ...await parse(await raceCancellable(downloadCapture(io, run)), { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq }) });
 				}
 				if (collected.length === 1) {
 					selectedAxis.value = collected[0].axis;
@@ -2106,7 +2113,7 @@ export function useResonanceLab(host: HostAdapter) {
 				// (which isn't measuring resonance at all). Only "move" gets the automatic disable/restore.
 				const run = method.value === "custom" ? await doCapture() : await withShaperDisabled(doCapture);
 				const csv = await raceCancellable(downloadCapture(io, run));
-				finish(parse(csv), `${selectedAxis.value} · ${t(`methods.${method.value}`)}`);
+				finish(await parse(csv), `${selectedAxis.value} · ${t(`methods.${method.value}`)}`);
 			}
 		} catch (e) {
 			if (e instanceof MeasurementCancelledError) {
@@ -2155,7 +2162,7 @@ export function useResonanceLab(host: HostAdapter) {
 			keepShaper: true, expectedSampleRate: sampleRate, programDir: effectiveProgramDir.value,
 			...axisLimits(before.axis), activationCode, activationSlot,
 		}));
-		const after = analyseCapture(parseAccelCsv(await raceCancellable(downloadCapture(io, run))), { minFreq, maxFreq });
+		const after = (await parse(await raceCancellable(downloadCapture(io, run)), { minFreq, maxFreq })).analysis;
 		const labels: Array<number> = [];
 		const beforeData: Array<number> = [];
 		const afterData: Array<number> = [];
@@ -2553,15 +2560,21 @@ export function useResonanceLab(host: HostAdapter) {
 		verifyResult.value = null;
 	}
 
-	function parse(csvText: string, freqRange?: { minFreq: number; maxFreq: number }) {
+	/** Hand the thread back so the page can redraw and respond before the next block of work. Not
+	 *  requestAnimationFrame: that stops firing while a phone's browser is in the background. */
+	const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+	async function parse(csvText: string, freqRange?: { minFreq: number; maxFreq: number }) {
+		await yieldToUi();
 		const capture = parseAccelCsv(csvText);
+		await yieldToUi();
 		return {
 			capture,
 			analysis: analyseCapture(capture, freqRange),
 		};
 	}
 
-	function finish(parsed: ReturnType<typeof parse>, source: string): void {
+	function finish(parsed: Awaited<ReturnType<typeof parse>>, source: string): void {
 		result.value = { axis: selectedAxis.value, when: new Date(), source, analysis: parsed.analysis, capture: parsed.capture };
 		overlay.value = parsed.analysis.recommendation?.best.name ?? "mzv";
 		chartMode.value = "spectrum";
@@ -2703,9 +2716,9 @@ export function useResonanceLab(host: HostAdapter) {
 			}
 			const sweeps = picks.filter((p) => p.kind === "sweep");
 			if (sweeps.length > 1) {
-				const collected: Array<{ axis: string } & ReturnType<typeof parse>> = [];
+				const collected: Array<{ axis: string } & Awaited<ReturnType<typeof parse>>> = [];
 				for (const s of sweeps) {
-					collected.push({ axis: s.axis, ...parse(await downloadRemote(s.name), { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq }) });
+					collected.push({ axis: s.axis, ...await parse(await downloadRemote(s.name), { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq }) });
 				}
 				multiResults.value = collected.map((c) => ({ axis: c.axis, analysis: c.analysis, capture: c.capture }));
 				combinedRec.value = computeCombinedRec(multiResults.value);
@@ -2718,7 +2731,7 @@ export function useResonanceLab(host: HostAdapter) {
 			// The CSV itself carries no record of what sweep range captured it - the current Start/End
 			// (Hz) controls are the best available approximation, so only apply them for a sweep capture.
 			const freqRange = one.kind === "sweep" ? { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq } : undefined;
-			finish(parse(await downloadRemote(one.name), freqRange), one.name);
+			finish(await parse(await downloadRemote(one.name), freqRange), one.name);
 		} catch (e) {
 			error.value = (e as Error).message || String(e);
 		} finally {
@@ -2732,7 +2745,7 @@ export function useResonanceLab(host: HostAdapter) {
 			return;
 		}
 		try {
-			finish(parse(await file.text()), file.name);
+			finish(await parse(await file.text()), file.name);
 			error.value = "";
 		} catch (e) {
 			error.value = (e as Error).message || String(e);
@@ -3104,7 +3117,8 @@ export function useResonanceLab(host: HostAdapter) {
 	// for a different reason (see CLAUDE.md). Only worth checking on a tool-changer, and only once at
 	// least one board is actually running multi-accelerometer firmware - below that, a tpost<N>.g M955
 	// line is exactly how "this tool only" is SUPPOSED to work (single-slot scheme), not a hazard.
-	watch(accelItems, async (items) => {
+	watch(accelSignature, async () => {
+		const items = accelItems.value;
 		if (items.length === 0 || allToolNumbers.value.length === 0) {
 			strayAccelLines.value = [];
 			return;
@@ -3236,6 +3250,7 @@ export function useResonanceLab(host: HostAdapter) {
 		adv,
 		goalTasks,
 		diagTasks,
+		taskItems,
 		activeTask,
 		taskAxisNote,
 		selectTask,

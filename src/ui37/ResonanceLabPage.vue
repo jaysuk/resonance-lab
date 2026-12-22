@@ -9,7 +9,7 @@
 <template>
 	<v-container fluid class="d-flex flex-column fill-height pa-0">
 		<!-- Top strip: title + global actions -->
-		<div class="d-flex align-center ga-2 px-3 py-2">
+		<div class="d-flex flex-wrap align-center ga-2 px-3 py-2">
 			<v-icon size="large" class="me-1">mdi-sine-wave</v-icon>
 			<span class="text-subtitle-1 font-weight-medium">{{ $t("plugins.resonanceLab.title") }}</span>
 			<v-spacer />
@@ -255,7 +255,7 @@
 
 		<div class="d-flex flex-grow-1" style="min-height: 0">
 			<!-- Task rail: pick the job by what you want to achieve -->
-			<v-list nav density="compact" class="flex-shrink-0 py-2 rlab-task-rail" style="width: 232px">
+			<v-list nav density="compact" class="d-none d-md-block flex-shrink-0 py-2 rlab-task-rail" style="width: 232px">
 				<v-list-subheader>{{ $t("plugins.resonanceLab.rail.goals") }}</v-list-subheader>
 				<v-list-item v-for="td in goalTasks" :key="td.id" :active="method === td.id" :disabled="running"
 							 :prepend-icon="td.icon" :title="$t(`plugins.resonanceLab.tasks.${td.id}.title`)" @click="selectTask(td.id)" />
@@ -263,10 +263,14 @@
 				<v-list-item v-for="td in diagTasks" :key="td.id" :active="method === td.id" :disabled="running"
 							 :prepend-icon="td.icon" :title="$t(`plugins.resonanceLab.tasks.${td.id}.title`)" @click="selectTask(td.id)" />
 			</v-list>
-			<v-divider vertical />
+			<v-divider vertical class="d-none d-md-block" />
 
 			<!-- Task panel -->
 			<div class="flex-grow-1 d-flex flex-column pa-3 rlab-task-panel" style="min-width: 0; min-height: 0; overflow-y: auto">
+				<!-- Narrow screens: the task rail would leave no room for the task itself -->
+				<v-select class="d-md-none flex-grow-0 mb-3" :model-value="method" :items="taskItems" item-title="title" item-value="value"
+						  density="compact" variant="outlined" hide-details :disabled="running" @update:model-value="selectTask" />
+
 				<!-- What this task does -->
 				<div class="d-flex align-center ga-2">
 					<v-icon size="large">{{ activeTask.icon }}</v-icon>
@@ -522,7 +526,7 @@
 					<v-alert v-if="verifyResult" :type="verifyResult.reduction > 0.5 ? 'success' : 'warning'" variant="tonal" density="comfortable" class="mb-2">
 						{{ $t("plugins.resonanceLab.results.verified", { shaper: displayName(verifyResult.shaper.name), freq: verifyResult.shaper.freq.toFixed(1), reduction: (verifyResult.reduction * 100).toFixed(0) }) }}
 					</v-alert>
-					<div v-if="!verifyResult && result.capture" class="d-flex align-center justify-end ga-3 mb-1">
+					<div v-if="!verifyResult && result.capture" class="d-flex flex-wrap align-center justify-end ga-3 mb-1">
 						<v-checkbox v-if="chartMode === 'spectrum' && result.capture.axes.length > 1" v-model="showChannels" density="compact" hide-details
 									:label="$t('plugins.resonanceLab.results.showChannels')" />
 						<v-btn-toggle v-model="chartMode" density="compact" variant="outlined" mandatory>
@@ -878,6 +882,7 @@ const {
 	adv,
 	goalTasks,
 	diagTasks,
+	taskItems,
 	activeTask,
 	taskAxisNote,
 	selectTask,

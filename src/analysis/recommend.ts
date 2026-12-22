@@ -156,6 +156,149 @@ export interface FitOptions {
 	scv?: number;
 }
 
+/** Spacing of the response lookup table, in (vibration frequency / shaper frequency). */
+const TABLE_STEP = 0.002;
+/** Spacing of the shaper frequency scan (Hz). */
+const SCAN_STEP = 0.2;
+
+/** One spectrum restricted to the scored band, with the parts of the residual sum that no shaper changes. */
+interface Band {
+	bins: Array<number>;
+	power: Array<number>;
+	/** Energy below this is considered already gone (see VIBRATION_REDUCTION). */
+	threshold: number;
+	/** Significant energy before any shaping. */
+	total: number;
+}
+
+function prepareBand(freqBins: ArrayLike<number>, psd: ArrayLike<number>, minFreq: number, maxFreq: number): Band {
+	const bins: Array<number> = [];
+	const power: Array<number> = [];
+	let psdMax = 0;
+	for (let i = 0; i < freqBins.length; i++) {
+		if (freqBins[i] >= minFreq && freqBins[i] <= maxFreq) {
+			bins.push(freqBins[i]);
+			power.push(psd[i]);
+			if (psd[i] > psdMax) {
+				psdMax = psd[i];
+			}
+		}
+	}
+	const threshold = psdMax / VIBRATION_REDUCTION;
+	let total = 0;
+	for (const p of power) {
+		total += Math.max(p - threshold, 0);
+	}
+	return { bins, power, threshold, total };
+}
+
+/** `estimateRemainingVibrations`' fraction, read from a response table for a shaper at `shaperFreq`. */
+function remainingFromTable(table: Float64Array, shaperFreq: number, band: Band): number {
+	const { bins, power, threshold, total } = band;
+	const scale = 1 / (shaperFreq * TABLE_STEP);
+	let remaining = 0;
+	for (let i = 0; i < bins.length; i++) {
+		const x = bins[i] * scale;
+		const j = x | 0;
+		const v = table[j] + (table[j + 1] - table[j]) * (x - j);
+		const left = v * power[i] - threshold;
+		if (left > 0) {
+			remaining += left;
+		}
+	}
+	return total > 0 ? remaining / total : 0;
+}
+
+interface Scanned {
+	freq: number;
+	vibrations: number;
+	smoothing: number;
+	score: number;
+}
+
+/**
+ * Pick the best frequency for one shaper type against one or more spectra (worst spectrum and worst
+ * test damping ratio govern), or null if the band leaves no frequency to try.
+ *
+ * A shaper's amplitudes don't depend on its target frequency and its delays scale as 1/f, so its
+ * response depends only on (vibration frequency / shaper frequency). Each test ratio's response is
+ * therefore computed once, at 1 Hz, and interpolated for every scanned frequency - evaluating it
+ * directly at each one froze the page for seconds on a phone. The values returned here are only for
+ * choosing; callers recompute the chosen frequency exactly.
+ */
+function scanShaper(
+	cfg: ShaperDefinition, bands: Array<Band>, dampingRatio: number, testRatios: Array<number>,
+	minFreq: number, maxFreq: number, scv: number,
+): number | null {
+	// Capped to the tested band - recommending a frequency the sweep never actually excited would be
+	// extrapolating beyond measured data.
+	const highest = Math.min(MAX_SHAPER_FREQ, maxFreq);
+	const lowest = Math.max(cfg.minFreq, minFreq);
+	if (highest < lowest) {
+		return null;
+	}
+	let topBin = 0;
+	for (const band of bands) {
+		for (const f of band.bins) {
+			if (f > topBin) {
+				topBin = f;
+			}
+		}
+	}
+	const unit = cfg.init(1, dampingRatio);
+	const grid = Float64Array.from({ length: Math.ceil(topBin / lowest / TABLE_STEP) + 2 }, (_, i) => i * TABLE_STEP);
+	const tables = testRatios.map((ratio) => estimateShaperResponse(unit, ratio, grid));
+
+	const candidates: Array<Scanned> = [];
+	let minVibr = Infinity;
+	// Scan top-down so equal-vibration ties resolve to the higher (less smoothing) frequency.
+	for (let f = highest; f >= lowest; f -= SCAN_STEP) {
+		const smoothing = estimateSmoothing(cfg.init(f, dampingRatio), 5000, scv);
+		let worst = 0;
+		for (const band of bands) {
+			for (const table of tables) {
+				const remaining = remainingFromTable(table, f, band);
+				if (remaining > worst) {
+					worst = remaining;
+				}
+			}
+		}
+		if (worst < minVibr) {
+			minVibr = worst;
+		}
+		candidates.push({ freq: f, vibrations: worst, smoothing, score: smoothing * (Math.pow(worst, 1.5) + worst * 0.2 + 0.01) });
+	}
+
+	// Among near-minimal-vibration candidates, pick the best score.
+	let selected: Scanned | null = null;
+	for (const c of candidates) {
+		if (c.vibrations <= minVibr * 1.1 + 0.0005 && (selected === null || c.score < selected.score)) {
+			selected = c;
+		}
+	}
+	return selected!.freq;
+}
+
+/** Exact worst-case residual of one shaper on one band, with the worst-case response per bin. */
+function evaluateShaper(shaper: ShaperImpulses, band: Band, testRatios: Array<number>): { vibrations: number; vals: Float64Array } {
+	let vibrations = 0;
+	const vals = new Float64Array(band.bins.length);
+	for (const ratio of testRatios) {
+		const { remaining, vals: v } = estimateRemainingVibrations(shaper, ratio, band.bins, band.power);
+		for (let i = 0; i < vals.length; i++) {
+			if (v[i] > vals[i]) {
+				vals[i] = v[i];
+			}
+		}
+		if (remaining > vibrations) {
+			vibrations = remaining;
+		}
+	}
+	return { vibrations, vals };
+}
+
+const scoreOf = (smoothing: number, vibrations: number): number => smoothing * (Math.pow(vibrations, 1.5) + vibrations * 0.2 + 0.01);
+
 /** Scan a frequency range for one shaper type and return its best fit. */
 export function fitShaper(cfg: ShaperDefinition, freqBins: ArrayLike<number>, psd: ArrayLike<number>, options: FitOptions = {}): ShaperFit | null {
 	const dampingRatio = Math.min(options.dampingRatio ?? DEFAULT_DAMPING_RATIO, maxShaperDamping(cfg.name));
@@ -164,68 +307,15 @@ export function fitShaper(cfg: ShaperDefinition, freqBins: ArrayLike<number>, ps
 	const maxFreq = options.maxFreq ?? MAX_FREQ;
 	const scv = options.scv ?? 5;
 
-	// Restrict the spectrum to the useful band.
-	const bins: Array<number> = [];
-	const power: Array<number> = [];
-	for (let i = 0; i < freqBins.length; i++) {
-		if (freqBins[i] >= minFreq && freqBins[i] <= maxFreq) {
-			bins.push(freqBins[i]);
-			power.push(psd[i]);
-		}
-	}
-
-	interface Candidate { freq: number; vibrations: number; smoothing: number; score: number; vals: Float64Array }
-	const candidates: Array<Candidate> = [];
-
-	// Scan top-down so equal-vibration ties resolve to the higher (less smoothing) frequency. Capped
-	// to the tested band too - recommending a frequency the sweep never actually excited would be
-	// extrapolating beyond measured data.
-	for (let f = Math.min(MAX_SHAPER_FREQ, maxFreq); f >= Math.max(cfg.minFreq, minFreq); f -= 0.2) {
-		const shaper = cfg.init(f, dampingRatio);
-		const smoothing = estimateSmoothing(shaper, 5000, scv);
-		let worst = 0;
-		const vals = new Float64Array(bins.length);
-		for (const ratio of testRatios) {
-			const { remaining, vals: v } = estimateRemainingVibrations(shaper, ratio, bins, power);
-			for (let i = 0; i < vals.length; i++) {
-				if (v[i] > vals[i]) {
-					vals[i] = v[i];
-				}
-			}
-			if (remaining > worst) {
-				worst = remaining;
-			}
-		}
-		const score = smoothing * (Math.pow(worst, 1.5) + worst * 0.2 + 0.01);
-		candidates.push({ freq: f, vibrations: worst, smoothing, score, vals });
-	}
-	if (candidates.length === 0) {
+	const band = prepareBand(freqBins, psd, minFreq, maxFreq);
+	const freq = scanShaper(cfg, [band], dampingRatio, testRatios, minFreq, maxFreq, scv);
+	if (freq === null) {
 		return null;
 	}
-
-	// Among near-minimal-vibration candidates, pick the best score.
-	let minVibr = Infinity;
-	for (const c of candidates) {
-		if (c.vibrations < minVibr) {
-			minVibr = c.vibrations;
-		}
-	}
-	let selected: Candidate | null = null;
-	for (const c of candidates) {
-		if (c.vibrations <= minVibr * 1.1 + 0.0005 && (selected === null || c.score < selected.score)) {
-			selected = c;
-		}
-	}
-	const s = selected!;
-	return {
-		name: cfg.name,
-		freq: s.freq,
-		dampingRatio,
-		vibrations: s.vibrations,
-		smoothing: s.smoothing,
-		score: s.score,
-		vals: s.vals,
-	};
+	const shaper = cfg.init(freq, dampingRatio);
+	const smoothing = estimateSmoothing(shaper, 5000, scv);
+	const { vibrations, vals } = evaluateShaper(shaper, band, testRatios);
+	return { name: cfg.name, freq, dampingRatio, vibrations, smoothing, score: scoreOf(smoothing, vibrations), vals };
 }
 
 /** Fit every shaper type and pick the recommendation (simpler shapers win unless clearly beaten). */
@@ -293,75 +383,25 @@ function fitShaperCombined(cfg: ShaperDefinition, spectra: Array<AxisSpectrum>, 
 	const maxFreq = options.maxFreq ?? MAX_FREQ;
 	const scv = options.scv ?? 5;
 
-	// Restrict each axis's spectrum to the useful band; each axis keeps its own bins.
-	const bands = spectra.map((s) => {
-		const bins: Array<number> = [];
-		const power: Array<number> = [];
-		for (let i = 0; i < s.freqBins.length; i++) {
-			if (s.freqBins[i] >= minFreq && s.freqBins[i] <= maxFreq) {
-				bins.push(s.freqBins[i]);
-				power.push(s.psd[i]);
-			}
-		}
-		return { axis: s.axis, bins, power };
-	});
-
-	interface Candidate {
-		freq: number; vibrations: number; smoothing: number; score: number;
-		perAxis: Array<{ axis: string; vibrations: number }>;
-	}
-	const candidates: Array<Candidate> = [];
-
-	// Capped to the tested band, same reasoning as fitShaper: don't recommend a frequency the sweep
-	// never actually excited.
-	for (let f = Math.min(MAX_SHAPER_FREQ, maxFreq); f >= Math.max(cfg.minFreq, minFreq); f -= 0.2) {
-		const shaper = cfg.init(f, dampingRatio);
-		const smoothing = estimateSmoothing(shaper, 5000, scv);
-		let worst = 0;
-		const perAxis: Array<{ axis: string; vibrations: number }> = [];
-		for (const band of bands) {
-			let axisWorst = 0;
-			for (const ratio of testRatios) {
-				const { remaining } = estimateRemainingVibrations(shaper, ratio, band.bins, band.power);
-				if (remaining > axisWorst) {
-					axisWorst = remaining;
-				}
-			}
-			perAxis.push({ axis: band.axis, vibrations: axisWorst });
-			if (axisWorst > worst) {
-				worst = axisWorst;
-			}
-		}
-		const score = smoothing * (Math.pow(worst, 1.5) + worst * 0.2 + 0.01);
-		candidates.push({ freq: f, vibrations: worst, smoothing, score, perAxis });
-	}
-	if (candidates.length === 0) {
+	// Each axis keeps its own bins.
+	const bands = spectra.map((s) => prepareBand(s.freqBins, s.psd, minFreq, maxFreq));
+	const freq = scanShaper(cfg, bands, dampingRatio, testRatios, minFreq, maxFreq, scv);
+	if (freq === null) {
 		return null;
 	}
-
-	// Among near-minimal-vibration candidates (worst axis), pick the best score.
-	let minVibr = Infinity;
-	for (const c of candidates) {
-		if (c.vibrations < minVibr) {
-			minVibr = c.vibrations;
-		}
-	}
-	let selected: Candidate | null = null;
-	for (const c of candidates) {
-		if (c.vibrations <= minVibr * 1.1 + 0.0005 && (selected === null || c.score < selected.score)) {
-			selected = c;
-		}
-	}
-	const s = selected!;
+	const shaper = cfg.init(freq, dampingRatio);
+	const smoothing = estimateSmoothing(shaper, 5000, scv);
+	const perAxis = bands.map((band, i) => ({ axis: spectra[i].axis, vibrations: evaluateShaper(shaper, band, testRatios).vibrations }));
+	const vibrations = perAxis.reduce((worst, p) => Math.max(worst, p.vibrations), 0);
 	return {
 		name: cfg.name,
-		freq: s.freq,
+		freq,
 		dampingRatio,
-		vibrations: s.vibrations,
-		smoothing: s.smoothing,
-		score: s.score,
+		vibrations,
+		smoothing,
+		score: scoreOf(smoothing, vibrations),
 		vals: new Float64Array(0), // no combined response curve is drawn; single-axis Inspect has it
-		perAxis: s.perAxis,
+		perAxis,
 	};
 }
 

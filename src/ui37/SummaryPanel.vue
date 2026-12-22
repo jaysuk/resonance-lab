@@ -49,6 +49,7 @@ import { computed } from "vue";
 
 import { useMachineStore } from "@/stores/machine";
 
+import { mapAccelerometers } from "../capture/tools";
 import { SHAPER_DISPLAY_NAMES, type ShaperName } from "../analysis/shapers";
 import { lastResult } from "../state";
 
@@ -61,7 +62,6 @@ const ready = computed(() => {
 	if (!machineStore.isConnected) {
 		return false;
 	}
-	const boards = (machineStore.model as { boards?: Array<{ accelerometer?: unknown } | null> }).boards ?? [];
-	return boards.some((b) => b && b.accelerometer);
+	return mapAccelerometers(machineStore.model).length > 0;
 });
 </script>
