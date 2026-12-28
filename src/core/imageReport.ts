@@ -3,7 +3,7 @@
  * where help is being asked for. Drawn straight onto a canvas, so it looks the same whatever theme
  * the page is in and needs nothing from the DOM's chart.
  */
-import type { ResultSnapshot } from "../analysis/savedResults";
+import { isIsolated, type ResultSnapshot } from "../analysis/savedResults";
 
 const WIDTH = 1400;
 const MARGIN = 60;
@@ -113,6 +113,14 @@ function draw(canvas: HTMLCanvasElement, snapshot: ResultSnapshot, title: string
 			pen = true;
 		});
 		ctx.stroke();
+		ctx.fillStyle = color;
+		s.data.forEach((v, k) => {
+			if (isIsolated(s.data, k)) {
+				ctx.beginPath();
+				ctx.arc(px(snapshot.labels[k]), py(v), 4, 0, 2 * Math.PI);
+				ctx.fill();
+			}
+		});
 
 		const y = top + PLOT_HEIGHT + 75 + i * LINE;
 		grid(left, y - 5, left + 36, y - 5);

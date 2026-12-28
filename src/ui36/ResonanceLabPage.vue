@@ -588,7 +588,7 @@
 						</v-card-text>
 					</v-card>
 					<div v-if="beltPeakRows.length" class="text-subtitle-2">{{ $t("plugins.resonanceLab.belts.peaksTitle") }}</div>
-					<v-simple-table dense class="mb-2">
+					<v-simple-table v-if="beltPeakRows.length" dense class="mb-2">
 						<thead>
 							<tr><th>{{ $t("plugins.resonanceLab.belts.beltA") }}</th><th>{{ $t("plugins.resonanceLab.belts.beltB") }}</th><th>{{ $t("plugins.resonanceLab.belts.gap") }}</th></tr>
 						</thead>

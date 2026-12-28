@@ -102,9 +102,8 @@
 		"clean": "No problem speeds found",
 		"cleanDetail": "Vibration stays near the baseline across the tested speed range.",
 		"problems": "Avoid printing at: {speeds}",
-		"problemsDetail": "These speeds excite a resonance (≥2× the baseline). Quietest tested speeds: {quiet}.",
 		"goodRanges": "Good speed ranges (mm/s): {ranges}.",
-		"noSpeeds": "None of those speeds can be reached in the space available. Lower the speeds."
+		"noSpeeds": "None of those speeds can be reached within the machine's travel and speed limits. Lower the speeds."
 	},
 	"motor": {
 		"clean": "No motor issues found",
@@ -321,6 +320,7 @@
 		"peak": "peak {freq} Hz",
 		"showChannels": "Show X/Y/Z channels",
 		"atLimit": "The best shaper sits at the top of the searched range ({hz} Hz), so a better one may lie above it. Raise End (Hz) and measure again.",
+		"atCeiling": "The best shaper sits at the top of the searched range ({hz} Hz), so a better one may lie above it.",
 		"refit": "Re-fit",
 		"saveResult": "Save result",
 		"image": "Image report"
@@ -420,6 +420,7 @@
 		"five": "Centre + 4 points",
 		"custom": "My own list",
 		"invalid": "Enter the test positions as one X,Y pair per line.",
+		"outside": "At least one test position is outside the machine's travel.",
 		"summary": "{axis} by position: {list}"
 	},
 	"saved": {

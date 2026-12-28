@@ -74,7 +74,8 @@ const FINE_DAMPING_MIN_SEC = 8;
 /**
  * The 0.5 s analysis window is itself ~2-3 Hz wide, which reads a lightly damped resonance as far
  * more damped than it is - and that figure goes into M593. A 1 s window halves the error; where the
- * finer (noisier) curve can't resolve a peak, the coarse estimate stands.
+ * finer (noisier) curve can't resolve a peak, or reads it implausibly sharp (which the fit would throw
+ * away in favour of the generic default), the coarse estimate stands.
  */
 function refineDamping(capture: AccelCapture, peaks: Array<ResonancePeak>): void {
 	const length = capture.channels[0]?.length ?? 0;
@@ -91,7 +92,7 @@ function refineDamping(capture: AccelCapture, peaks: Array<ResonancePeak>): void
 			}
 		}
 		const zeta = best > 0 ? estimateDampingAt(fine.freqs, curve, best) : undefined;
-		if (zeta !== undefined && (peak.dampingRatio === undefined || zeta < peak.dampingRatio)) {
+		if (isPlausibleDamping(zeta) && (peak.dampingRatio === undefined || zeta < peak.dampingRatio)) {
 			peak.dampingRatio = zeta;
 		}
 	}
@@ -170,7 +171,7 @@ export function combinedRecommendation(
 }
 
 /** `values` (on `from`) read off at each of `to`, linearly. Rates differ slightly between recordings. */
-function resample(from: Float64Array, values: Float64Array, to: Float64Array): Float64Array {
+export function resample(from: Float64Array, values: Float64Array, to: Float64Array): Float64Array {
 	let j = 0;
 	return to.map((x) => {
 		while (j < from.length - 2 && from[j + 1] < x) {

@@ -14,6 +14,7 @@ interface ModelAxis {
 	max?: number;
 	visible?: boolean;
 	acceleration?: number;
+	/** Maximum speed (mm/s). */
 	speed?: number;
 	stepsPerMm?: number;
 	microstepping?: { value?: number } | null;
@@ -155,6 +156,14 @@ export function maxLength(o: MotorOption, m: unknown): number {
 		return (axis.max - axis.min) / Math.abs(o.direction[i]);
 	});
 	return Math.floor(Math.min(...limits));
+}
+
+/** Highest path speed (mm/s) along `option`'s direction that every involved axis's own speed limit allows. */
+export function maxSpeed(o: MotorOption, m: unknown): number {
+	return Math.min(...o.axes.map((letter, i) => {
+		const speed = findAxis(m, letter)?.speed;
+		return typeof speed === "number" && speed > 0 ? speed / Math.abs(o.direction[i]) : Infinity;
+	}));
 }
 
 /**

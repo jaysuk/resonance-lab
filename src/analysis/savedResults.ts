@@ -32,10 +32,16 @@ const LS_KEY = "resonanceLab.savedResults";
 /** Browser storage is small; the oldest entries make way. */
 export const MAX_SAVED = 30;
 
+/** One damaged or foreign entry must not take the dialog, and every good entry, down with it. */
+function isSavedResult(r: Partial<SavedResult> | null): r is SavedResult {
+	return !!r && typeof r.id === "string" && Array.isArray(r.labels) && Array.isArray(r.notes)
+		&& Array.isArray(r.series) && r.series.every((s) => Array.isArray(s?.data));
+}
+
 export function loadSavedResults(): Array<SavedResult> {
 	try {
 		const parsed: unknown = JSON.parse(localStorage.getItem(LS_KEY) ?? "[]");
-		return Array.isArray(parsed) ? (parsed as Array<SavedResult>) : [];
+		return Array.isArray(parsed) ? parsed.filter(isSavedResult) : [];
 	} catch {
 		return [];
 	}
@@ -65,9 +71,21 @@ export function makeSavedResult(snapshot: ResultSnapshot, name: string, when: Da
 }
 
 /** `data` (against `from`) read off at each of `to`; no value outside the measured range. */
-function alignTo(from: Array<number>, data: Array<number>, to: Array<number>): Array<number> {
+export function alignTo(from: Array<number>, data: Array<number>, to: Array<number>): Array<number> {
+	// Measured points are taken as they are: interpolating at one would lose it if its neighbour is a gap
+	// (a motor sweep has one order's reading at each frequency and gaps for the rest).
+	const measured = new Map<number, number>();
+	from.forEach((x, i) => {
+		if (!measured.has(x) && Number.isFinite(data[i])) {
+			measured.set(x, data[i]);
+		}
+	});
 	let j = 0;
 	return to.map((x) => {
+		const exact = measured.get(x);
+		if (exact !== undefined) {
+			return exact;
+		}
 		if (from.length === 0 || x < from[0] || x > from[from.length - 1]) {
 			return NaN;
 		}
@@ -81,6 +99,11 @@ function alignTo(from: Array<number>, data: Array<number>, to: Array<number>): A
 		const b = data[j + 1] ?? a;
 		return a + t * (b - a);
 	});
+}
+
+/** A finite point with a gap on both sides: a line has nothing to draw there, so it needs a dot. */
+export function isIsolated(data: Array<number>, i: number): boolean {
+	return Number.isFinite(data[i]) && !Number.isFinite(data[i - 1]) && !Number.isFinite(data[i + 1]);
 }
 
 /** Both results on one set of axes: the first solid, the second dashed. */

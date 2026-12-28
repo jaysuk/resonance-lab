@@ -12,6 +12,8 @@
 import { Chart } from "chart.js/auto";
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 
+import { isIsolated } from "../../analysis/savedResults";
+
 const props = defineProps<{
 	labels: Array<number | string>;
 	series: Array<{ label: string; data: Array<number>; color: string; dash?: boolean }>;
@@ -44,7 +46,7 @@ function render(): void {
 			datasets: props.series.map((s) => ({
 				label: s.label, data: s.data, borderColor: s.color,
 				backgroundColor: `${s.color}30`, fill: !s.dash, borderDash: s.dash ? [6, 4] : undefined,
-				pointRadius: props.labels.length <= 24 ? 3 : 0, borderWidth: 1.5, tension: 0.15,
+				pointRadius: s.data.map((_, i) => (props.labels.length <= 24 || isIsolated(s.data, i) ? 3 : 0)), borderWidth: 1.5, tension: 0.15,
 			})),
 		},
 		options: {

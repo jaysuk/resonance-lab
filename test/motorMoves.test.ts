@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-	analysisWindow, buildMotorMove, constantSpeedWindow, deriveMotorOptions, maxSpeedForRate, maxTuneSpeed,
+	analysisWindow, buildMotorMove, constantSpeedWindow, deriveMotorOptions, maxSpeed, maxSpeedForRate, maxTuneSpeed,
 } from "../src/capture/motorMoves";
 import type { MachineIO } from "../src/capture/orchestrator";
 import { runMotorPointCapture } from "../src/capture/orchestrator";
@@ -269,5 +269,14 @@ describe("runMotorPointCapture", () => {
 		});
 		const armLine = order.find((o) => o.includes("M956"))!;
 		expect(armLine).toContain("M956 P3 S");
+	});
+});
+
+describe("maxSpeed", () => {
+	it("is the axis limit along one axis, and more along a diagonal that shares it", () => {
+		const [diagonal] = deriveMotorOptions(coreXY);
+		expect(maxSpeed(diagonal, coreXY)).toBeCloseTo(500 * Math.SQRT2, 3);
+		expect(maxSpeed(deriveMotorOptions(cartesianWithZ)[0], cartesianWithZ)).toBe(40);
+		expect(maxSpeed(diagonal, {})).toBe(Infinity);
 	});
 });

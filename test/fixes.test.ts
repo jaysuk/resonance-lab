@@ -71,6 +71,14 @@ describe("damping, smoothing and search range", () => {
 		expect(zeta).toBeLessThan(0.06);
 	});
 
+	it("keeps the coarse ratio when the finer reading is too sharp to be used", () => {
+		// 0.012 reads below the plausible floor with the long window; falling back to the generic 0.1
+		// would be much further from the truth than the coarse estimate.
+		const analysis = analyseCapture(resonance(55, 0.012), { minFreq: 5, maxFreq: 135 });
+		expect(analysis.peaks[0].dampingRatio).toBeGreaterThanOrEqual(0.02);
+		expect(analysis.recommendation!.best.dampingRatio).toBeLessThan(0.05);
+	});
+
 	it("makes the corner speed matter to the smoothing penalty", () => {
 		const shaper = SHAPERS[0].init(50, 0.1);
 		expect(estimateSmoothing(shaper, 5000, 50)).toBeGreaterThan(estimateSmoothing(shaper, 5000, 5) * 1.5);
