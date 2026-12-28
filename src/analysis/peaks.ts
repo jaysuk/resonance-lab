@@ -48,6 +48,9 @@ export function findPeaks(freqs: ArrayLike<number>, psd: ArrayLike<number>, thre
 	return kept;
 }
 
+/** The spectrum climbing back by this much of the peak's height means another resonance has started. */
+const VALLEY_RISE = 0.1;
+
 /**
  * Half-power-bandwidth damping estimate at a peak: zeta ~= (f2 - f1) / (2 * f0), where f1/f2 are
  * where the PSD falls to half the peak power on each side. Returns undefined when the bandwidth
@@ -57,9 +60,12 @@ export function estimateDampingAt(freqs: ArrayLike<number>, psd: ArrayLike<numbe
 	const half = psd[peakIndex] / 2;
 	let f1: number | undefined;
 	let f2: number | undefined;
+	const rise = psd[peakIndex] * VALLEY_RISE;
+	let low = psd[peakIndex];
 	for (let i = peakIndex; i > 0; i--) {
-		if (psd[i - 1] > psd[peakIndex]) {
-			return undefined; // ran into a bigger neighbour before dropping to half power
+		low = Math.min(low, psd[i]);
+		if (psd[i - 1] > psd[peakIndex] || psd[i - 1] > low + rise) {
+			return undefined; // ran into a neighbouring resonance before dropping to half power
 		}
 		if (psd[i] >= half && psd[i - 1] < half) {
 			// Linear interpolation between the bins straddling the half-power level.
@@ -68,8 +74,10 @@ export function estimateDampingAt(freqs: ArrayLike<number>, psd: ArrayLike<numbe
 			break;
 		}
 	}
+	low = psd[peakIndex];
 	for (let i = peakIndex; i < psd.length - 1; i++) {
-		if (psd[i + 1] > psd[peakIndex]) {
+		low = Math.min(low, psd[i]);
+		if (psd[i + 1] > psd[peakIndex] || psd[i + 1] > low + rise) {
 			return undefined;
 		}
 		if (psd[i] >= half && psd[i + 1] < half) {

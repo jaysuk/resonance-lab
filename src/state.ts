@@ -18,6 +18,7 @@ import { computed, ref } from "vue";
 
 import type { OrientationSolution } from "./analysis/axesMap";
 import type { BeltComparison } from "./analysis/belts";
+import type { HealthIssue } from "./analysis/health";
 import type { MotorFinding, MotorSweep } from "./analysis/motorHarmonics";
 import type { HarmonicTuningResult } from "./analysis/motorTuning";
 import type { CaptureAnalysis } from "./analysis/pipeline";
@@ -32,10 +33,27 @@ export interface SessionResult {
 	analysis: CaptureAnalysis;
 	/** Raw capture retained for views that need the time series (spectrogram). */
 	capture?: AccelCapture;
+	/** Accelerometer it was recorded with, so a verify re-measures with the same one. */
+	accelId?: string;
+	/** Test positions it is the worst case of (absent or one = the centre). */
+	positions?: Array<TestPosition>;
+}
+
+/** Where on the bed a sweep was run from, and what resonated there. */
+export interface TestPosition {
+	x: number;
+	y: number;
+	peak: number | null;
 }
 
 /** One axis of a multi-axis calibration run (kept here so the overlay survives leaving the page). */
-export interface MultiAxisResult { axis: string; analysis: CaptureAnalysis; capture: AccelCapture }
+export interface MultiAxisResult {
+	axis: string;
+	analysis: CaptureAnalysis;
+	capture: AccelCapture;
+	accelId?: string;
+	positions?: Array<TestPosition>;
+}
 
 /** Result of the motor-quality task: a speed sweep summarized by absolute frequency, plus its findings. */
 export interface MotorSessionResult {
@@ -50,6 +68,7 @@ export interface MotorSessionResult {
 	speeds: Array<number>;
 	/** Worst overflow count across the recordings that made up this result. */
 	overflows: number;
+	health?: Array<HealthIssue>;
 }
 
 /** Result of the motor-quality-tuning task: the search outcome per harmonic, plus the G-code to persist it. */
@@ -93,7 +112,7 @@ interface ToolSession {
 	multiResults: Array<MultiAxisResult>;
 	/** Shaper recommendation weighing every axis in `multiResults` at once (RRF's M593 is machine-wide). */
 	combinedRec: CombinedRecommendationResult | null;
-	orientationResult: { solution: OrientationSolution; accelId: string; coupling: number } | null;
+	orientationResult: { solution: OrientationSolution; accelId: string; coupling: number; health?: Array<HealthIssue> } | null;
 	beltResult: BeltComparison | null;
 	profileResult: VibrationProfile | null;
 	motorResult: MotorSessionResult | null;

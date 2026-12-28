@@ -19,6 +19,12 @@ import { buildReport, downloadReport } from "dwc-plugin-runtime/diagnostics";
 
 import { analyzeAxisBurst, detectVerticalAxis, solveOrientation } from "../analysis/axesMap";
 import { compareBelts } from "../analysis/belts";
+import { checkHealth, uniqueIssues, type HealthIssue } from "../analysis/health";
+import {
+	loadSavedResults, makeSavedResult, MAX_SAVED, overlayResults, storeSavedResults,
+	type ResultSnapshot, type SavedResult,
+} from "../analysis/savedResults";
+import { downloadImageReport } from "./imageReport";
 import {
 	analyzeMotorHarmonics, gradeOrders, type MotorHarmonics, type MotorLevel, summarizeMotorSweep, toDisplacementUm,
 } from "../analysis/motorHarmonics";
@@ -31,12 +37,13 @@ import {
 	defaultTuningSchedule, parsePhaseCorrections, tuneHarmonic,
 	type HarmonicTuningResult, type PhaseCorrection, type TuningMeasurement,
 } from "../analysis/motorTuning";
-import { analyseCapture, type CaptureAnalysis } from "../analysis/pipeline";
+import {
+	analyseCapture, combinedRecommendation, refitAnalysis, worstCaseAnalysis, type AnalyseOptions, type CaptureAnalysis,
+} from "../analysis/pipeline";
 import {
 	buildDiagnosticsExport, type DiagCorrection, type DiagLabel, type DiagRun, type DiagRunKind, finishRun, pushRun, recordCapture, startRun,
 } from "../analysis/tuneDiagnostics";
 import { analyzeTuneLeg, LockTracker, MAX_LOCK_RETAKES, type LockSummary, type LockWarning } from "../analysis/fundamentalLock";
-import { findBestShaperCombined, type CombinedRecommendationResult } from "../analysis/recommend";
 import { SHAPER_DISPLAY_NAMES, type ShaperName } from "../analysis/shapers";
 import { computeSpectrogram } from "../analysis/stft";
 import { buildVibrationProfile } from "../analysis/vibration";
@@ -48,7 +55,7 @@ import {
 import {
 	accelCanAddress, beltEstimatedDurationSec, DEFAULT_PROGRAM_DIR, downloadCapture, findAccelerometers, parseAccelRateFromReport,
 	resizeForActualRate, runBeltCapture, runFixedExcitation, runMotorPointCapture, runNativeCapture, runRateProbe,
-	runSpeedPointCapture, runSweepCapture, type AccelerometerRef, type MachineIO,
+	runSweepCapture, type AccelerometerRef, type MachineIO,
 } from "../capture/orchestrator";
 import { shaperRestoreGcode, type ShaperState } from "../capture/sweep";
 import { accelForTool, findAccelModelEntry } from "../capture/tools";
@@ -65,6 +72,7 @@ import {
 	activeTool, beltResult, combinedRec, findOrientationEntry, lastResult, loadOrientationRegistry,
 	measurementRunning, method, motorResult, motorTuneResult, multiResults, orientationResult, profileResult,
 	saveOrientationEntry, selectedAxes, selectedAxis, selectedMotor, type CaptureMethod, type MotorTuneResult, type MultiAxisResult,
+	type TestPosition,
 } from "../state";
 // Only the pieces the logic itself drives. The rest of the update surface (updateState,
 // pendingReload, the apply/check actions) is module-level reactive state the templates import
@@ -291,6 +299,13 @@ export function useResonanceLab(host: HostAdapter) {
 		customMoves: "",
 		motorSpeedMin: 20, motorSpeedMax: 120, motorSpeedStep: 25, motorLength: 100,
 		tuneSpeed: 0, tuneLength: 0, // 0 = "not yet defaulted" - see the tuneSpeed/tuneLength watcher below
+		/** M593 S to design with instead of the measured damping ratio; null = measured. */
+		dampingOverride: null as number | null,
+		/** Where to sweep from: the centre, the centre plus four quarter points, or the user's own list. */
+		positionMode: "centre" as "centre" | "five" | "custom",
+		customPositions: "",
+		/** On CoreXY, profile each motor on its own diagonal instead of the selected axis. */
+		profileMotors: true,
 		/** Move to this Z (mm) before measuring; null = leave Z at whatever it currently is. */
 		zHeight: loadZHeight() as number | null,
 	});
@@ -358,7 +373,8 @@ export function useResonanceLab(host: HostAdapter) {
 		const a = adv.value;
 		let secs: number;
 		switch (method.value) {
-			case "sweep": secs = ((a.endFreq - a.startFreq) / Math.max(0.1, a.hzPerSec) + 6) * Math.max(1, selectedAxes.value.length); break;
+			case "sweep": secs = ((a.endFreq - a.startFreq) / Math.max(0.1, a.hzPerSec) + 6) * Math.max(1, selectedAxes.value.length)
+				* Math.max(1, sweepPositions()?.length ?? 1); break;
 			case "belts": {
 				// Always exactly 2 physical sweeps now (belt A self-times its own recording instead of a
 				// separate probe move - see the belts branch of measure()). On a cold cache, belt A may
@@ -370,7 +386,7 @@ export function useResonanceLab(host: HostAdapter) {
 			case "profile": {
 				let s = 0;
 				for (let v = a.speedMin; v <= a.speedMax; v += Math.max(1, a.speedStep)) {
-					s += 240 / Math.max(1, v) + 4;
+					s += (240 / Math.max(1, v) + 4) * profileDirections().length;
 				}
 				secs = s;
 				break;
@@ -492,6 +508,108 @@ export function useResonanceLab(host: HostAdapter) {
 		delete: async (path) => { await host.delete(path); },
 		makeDirectory: async (path) => { await host.makeDirectory(path); },
 	};
+
+	// ── Accelerometer per axis ───────────────────────────────────────────────────
+	// A bed-slinger wants X measured on the toolhead and Y on the bed, then one shaper fitted to both.
+	/** Axis letter -> accelerometer id. An axis not listed uses the selected accelerometer. */
+	const accelByAxis = ref<Record<string, string>>({});
+	function setAxisAccel(axis: string, id: string): void {
+		accelByAxis.value = { ...accelByAxis.value, [axis]: id };
+	}
+	function accelById(id: string | undefined): AccelerometerRef | undefined {
+		return accelItems.value.find((a) => a.id === id);
+	}
+	function accelForAxis(axis: string): AccelerometerRef | undefined {
+		return accelById(accelByAxis.value[axis]) ?? selectedAccel.value ?? accelItems.value[0];
+	}
+	const axisAccelRows = computed(() => (accelItems.value.length > 1 && selectedAxes.value.length > 0
+		? selectedAxes.value.map((axis) => ({ axis, value: accelForAxis(axis)?.id ?? "" }))
+		: []));
+	const accelChoices = computed(() => accelItems.value.map((a) => ({ title: a.label, value: a.id })));
+
+	// ── Test positions ───────────────────────────────────────────────────────────
+	const positionModeItems = computed(() => (["centre", "five", "custom"] as const).map((value) => ({
+		title: t(`positions.${value}`), value,
+	})));
+
+	/** The XY points to sweep from, or null for the plain centre (or an unusable custom list). */
+	function sweepPositions(): Array<{ x: number; y: number }> | null {
+		if (adv.value.positionMode === "custom") {
+			const points = adv.value.customPositions.split(/[\n;]+/).map((l) => l.trim()).filter(Boolean)
+				.map((l) => l.split(/[,\s]+/).map(Number));
+			return points.length > 0 && points.every((p) => p.length === 2 && p.every((v) => Number.isFinite(v)))
+				? points.map(([x, y]) => ({ x, y })) : null;
+		}
+		if (adv.value.positionMode !== "five") {
+			return null;
+		}
+		const axes = (host.model() as { move?: { axes?: Array<{ letter?: string; min?: number; max?: number }> } }).move?.axes ?? [];
+		const at = (letter: string, fraction: number): number => {
+			const ax = axes.find((a) => a.letter === letter);
+			return ax && typeof ax.min === "number" && typeof ax.max === "number" ? Math.round(ax.min + (ax.max - ax.min) * fraction) : 0;
+		};
+		return [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]].map(([x, y]) => ({ x: at("X", x), y: at("Y", y) }));
+	}
+
+	/** What a fit is run with: the swept band, and the typed damping ratio if there is one. */
+	function dampingOverride(): number | undefined {
+		const z = adv.value.dampingOverride;
+		return typeof z === "number" && z > 0 && z < 1 ? z : undefined;
+	}
+	function sweepFitOptions(): AnalyseOptions {
+		return { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq, dampingRatio: dampingOverride() };
+	}
+
+	/**
+	 * Sweep one axis from every test position and analyse the worst case of them. `keepShaper` is the
+	 * verify pass, which must repeat exactly what the "before" measured.
+	 */
+	async function sweepAxis(
+		accel: AccelerometerRef, axis: string, positions: Array<{ x: number; y: number }> | null,
+		extra: { keepShaper?: boolean; restoreShaper?: ShaperState },
+	): Promise<{ analysis: CaptureAnalysis; capture: ReturnType<typeof parseAccelCsv>; positions?: Array<TestPosition> }> {
+		const activation = await resolveActivationCode(accel);
+		if (!activation.ok) {
+			throw new Error(error.value);
+		}
+		const sampleRate = await readAccelRate(accel.id);
+		const analyses: Array<CaptureAnalysis> = [];
+		let capture: ReturnType<typeof parseAccelCsv> | undefined;
+		const measured: Array<TestPosition> = [];
+		for (const pos of positions ?? [null]) {
+			if (pos) {
+				const feed = Math.min(axisLimits("X").maxFeedrate, axisLimits("Y").maxFeedrate);
+				await sendMove(`G1 X${pos.x} Y${pos.y} F${feed} M400`);
+			}
+			const center = pos && axis === "X" ? pos.x : pos && axis === "Y" ? pos.y : centerOf(axis);
+			const run = await raceCancellable(runSweepCapture(io, {
+				accelerometer: accel, axis, center,
+				startFreq: adv.value.startFreq, endFreq: adv.value.endFreq, hzPerSec: adv.value.hzPerSec,
+				expectedSampleRate: sampleRate, programDir: effectiveProgramDir.value, ...axisLimits(axis), ...extra,
+				activationCode: activation.code, activationSlot: activation.slot,
+			}));
+			const parsed = await parse(await raceCancellable(downloadCapture(io, run)), sweepFitOptions(), true);
+			analyses.push(parsed.analysis);
+			capture = capture ?? parsed.capture;
+			if (pos) {
+				measured.push({ x: pos.x, y: pos.y, peak: parsed.analysis.peaks[0]?.freq ?? null });
+			}
+		}
+		return { analysis: worstCaseAnalysis(analyses), capture: capture!, positions: measured.length > 0 ? measured : undefined };
+	}
+
+	// ── Speed-profile directions ─────────────────────────────────────────────────
+	const isCoreKinematics = computed(() => String((host.model() as { move?: { kinematics?: { name?: string } } }).move?.kinematics?.name ?? "")
+		.toLowerCase().includes("core"));
+
+	/** Each motor's own diagonal on a core machine (when asked and derivable), else the selected axis. */
+	function profileDirections(): Array<MotorOption> {
+		const axis = selectedAxis.value;
+		const motors = isCoreKinematics.value && adv.value.profileMotors
+			? motorOptions.value.filter((o) => o.axes.length === 2 && o.axes.includes(axis)) : [];
+		return motors.length > 0 ? motors
+			: [{ motor: axis, label: axis, axes: [axis], direction: [1], stepFactor: 1, fullStepsPerMm: 1 }];
+	}
 
 	// ── Single-accelerometer activation (RRF >= 3.7.0-rc.1) ───────────────────────
 	// M955/M956 collapsed to exactly one accelerometer active machine-wide, addressed via C rather
@@ -1724,7 +1842,10 @@ export function useResonanceLab(host: HostAdapter) {
 						moveResults[ax] = analyzeAxisBurst(capture);
 					}
 					const gravity = detectVerticalAxis(firstCapture!, moveResults.X!.dc);
-					orientationResult.value = { solution: solveOrientation(moveResults, gravity), accelId: accel.id, coupling: Math.max(moveResults.X!.coupling, moveResults.Y!.coupling) };
+					orientationResult.value = {
+						solution: solveOrientation(moveResults, gravity), accelId: accel.id,
+						coupling: Math.max(moveResults.X!.coupling, moveResults.Y!.coupling), health: checkHealth(firstCapture!),
+					};
 					lastResult.value = null;
 				} finally {
 					if (configuresByC) {
@@ -1745,6 +1866,7 @@ export function useResonanceLab(host: HostAdapter) {
 				const results: Array<MotorHarmonics> = [];
 				const speeds: Array<number> = [];
 				let overflows = 0;
+				const health: Array<HealthIssue> = [];
 				await withShaperDisabled(async () => {
 					for (const speed of plannedMotorSpeeds(sampleRate)) {
 						const m = buildMotorMove(motor, host.model(), adv.value.motorLength, speed);
@@ -1762,6 +1884,7 @@ export function useResonanceLab(host: HostAdapter) {
 							// slightly from the sizing estimate) - skip the point, keep the rest of the sweep.
 						}
 						overflows = Math.max(overflows, cap.overflows);
+						health.push(...checkHealth(cap));
 					}
 				});
 				lastResult.value = null;
@@ -1770,7 +1893,7 @@ export function useResonanceLab(host: HostAdapter) {
 					motorResult.value = null;
 				} else {
 					const sweep = summarizeMotorSweep(results);
-					motorResult.value = { motor: motor.motor, label: motor.label, sweep, findings: gradeOrders(sweep), speeds, overflows };
+					motorResult.value = { motor: motor.motor, label: motor.label, sweep, findings: gradeOrders(sweep), speeds, overflows, health: uniqueIssues(health) };
 				}
 			} else if (method.value === "motortune") {
 				const motor = activeMotor.value;
@@ -2068,37 +2191,67 @@ export function useResonanceLab(host: HostAdapter) {
 				// Analyse (and chart) only the swept band, with a little margin either side.
 				beltResult.value = compareBelts(a, b, adv.value.beltEnd + 10, Math.max(0, adv.value.beltStart - 5));
 			} else if (method.value === "profile") {
-				const entries: Array<{ speed: number; capture: ReturnType<typeof parseAccelCsv> }> = [];
+				const entries: Array<{ speed: number; capture: ReturnType<typeof parseAccelCsv>; direction: string }> = [];
+				const directions = profileDirections();
 				await withShaperDisabled(async () => {
 					for (let speed = adv.value.speedMin; speed <= adv.value.speedMax; speed += Math.max(1, adv.value.speedStep)) {
-						const run = await raceCancellable(runSpeedPointCapture(io, { accelerometer: accel, axis: selectedAxis.value, center: axisCenter(), speed, expectedSampleRate: sampleRate, activationCode, activationSlot }));
-						entries.push({ speed, capture: parseAccelCsv(await raceCancellable(downloadCapture(io, run))) });
+						for (const direction of directions) {
+							// Long enough for a usable stretch at speed, without leaving the machine.
+							const length = Math.min(Math.max(120, speed * 1.5), Math.floor(maxLength(direction, host.model()) * 0.8));
+							const move = buildMotorMove(direction, host.model(), length, speed);
+							const window = constantSpeedWindow(move);
+							if (window.duration <= 0) {
+								continue; // never reaches this speed in the space available
+							}
+							const run = await raceCancellable(runMotorPointCapture(io, {
+								accelerometer: accel, move, roundTrip: true, kind: "speed", expectedSampleRate: sampleRate, activationCode, activationSlot,
+							}));
+							const cap = parseAccelCsv(await raceCancellable(downloadCapture(io, run)));
+							// Only the stretches at constant speed, out and back: the ramps and the idle time
+							// around them say nothing about what this speed does.
+							const count = cap.channels[0]?.length ?? 0;
+							const legs = [0, window.moveDuration].map((offset) => analysisWindow(move, cap.samplingRate, count, offset));
+							const channels = cap.channels.map((ch) => {
+								const parts = legs.map((leg) => ch.slice(leg.start, Math.max(leg.start, leg.end)));
+								const joined = new Float64Array(parts[0].length + parts[1].length);
+								joined.set(parts[0]);
+								joined.set(parts[1], parts[0].length);
+								return joined;
+							});
+							entries.push({ speed, capture: { ...cap, channels }, direction: direction.label });
+						}
 					}
 				});
 				lastResult.value = null;
-				profileResult.value = buildVibrationProfile(entries);
+				if (entries.length === 0) {
+					error.value = t("profile.noSpeeds");
+				} else {
+					profileResult.value = buildVibrationProfile(entries);
+				}
 			} else if (method.value === "sweep") {
 				// Sweep each selected axis in turn. One axis → the rich single-axis verdict; several →
 				// overlay them and list a per-axis suggestion (RRF applies one shaper machine-wide).
 				const axes = selectedAxes.value.length ? selectedAxes.value : [selectedAxis.value];
 				const restoreShaper = currentShaperState();
-				const collected: Array<{ axis: string } & Awaited<ReturnType<typeof parse>>> = [];
+				const positions = sweepPositions();
+				if (adv.value.positionMode !== "centre" && !positions) {
+					error.value = t("positions.invalid");
+					return;
+				}
+				const collected: Array<MultiAxisResult> = [];
 				for (const ax of axes) {
-					const run = await raceCancellable(runSweepCapture(io, {
-						accelerometer: accel, axis: ax, center: centerOf(ax),
-						startFreq: adv.value.startFreq, endFreq: adv.value.endFreq, hzPerSec: adv.value.hzPerSec,
-						expectedSampleRate: sampleRate, programDir: effectiveProgramDir.value, ...axisLimits(ax),
-						restoreShaper, activationCode, activationSlot,
-					}));
-					collected.push({ axis: ax, ...await parse(await raceCancellable(downloadCapture(io, run)), { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq }) });
+					const axisAccel = accelForAxis(ax) ?? accel;
+					collected.push({ axis: ax, accelId: axisAccel.id, ...await sweepAxis(axisAccel, ax, positions, { restoreShaper }) });
 				}
 				if (collected.length === 1) {
-					selectedAxis.value = collected[0].axis;
-					finish(collected[0], `${collected[0].axis} · ${t("methods.sweep")}`);
+					const only = collected[0];
+					selectedAxis.value = only.axis;
+					finish(only, `${only.axis} · ${t("methods.sweep")}`);
+					result.value = { ...result.value!, accelId: only.accelId, positions: only.positions };
 				} else {
 					lastResult.value = null;
-					multiResults.value = collected.map((c) => ({ axis: c.axis, analysis: c.analysis, capture: c.capture }));
-					combinedRec.value = computeCombinedRec(multiResults.value);
+					multiResults.value = collected;
+					combinedRec.value = combinedRecommendation(collected, sweepFitOptions());
 				}
 			} else {
 				const doCapture = () => raceCancellable(runNativeCapture(io, {
@@ -2148,21 +2301,16 @@ export function useResonanceLab(host: HostAdapter) {
 	/**
 	 * Re-sweep one axis with the shaper ACTIVE (`keepShaper`) and compare energy against `before`'s
 	 * already-measured (no-shaper) spectrum, restricted to the same band the original recommendation
-	 * was scored on. Shared by the single-axis Verify and the multi-axis "verify all" below.
+	 * was scored on. Uses the accelerometer and test positions the "before" used. Shared by the
+	 * single-axis Verify and the multi-axis "verify all" below.
 	 */
 	async function verifyAxis(
-		accel: AccelerometerRef, before: { axis: string; analysis: CaptureAnalysis }, sampleRate: number,
-		activationCode: string | undefined, activationSlot: number | undefined,
+		before: { axis: string; analysis: CaptureAnalysis; accelId?: string; positions?: Array<TestPosition> },
 	): Promise<{ reduction: number; labels: Array<number>; beforeData: Array<number>; afterData: Array<number> }> {
 		const minFreq = adv.value.startFreq;
 		const maxFreq = adv.value.endFreq;
-		const run = await raceCancellable(runSweepCapture(io, {
-			accelerometer: accel, axis: before.axis, center: centerOf(before.axis),
-			startFreq: adv.value.startFreq, endFreq: adv.value.endFreq, hzPerSec: adv.value.hzPerSec,
-			keepShaper: true, expectedSampleRate: sampleRate, programDir: effectiveProgramDir.value,
-			...axisLimits(before.axis), activationCode, activationSlot,
-		}));
-		const after = (await parse(await raceCancellable(downloadCapture(io, run)), { minFreq, maxFreq })).analysis;
+		const accel = accelById(before.accelId) ?? accelForAxis(before.axis)!;
+		const after = (await sweepAxis(accel, before.axis, before.positions ?? null, { keepShaper: true })).analysis;
 		const labels: Array<number> = [];
 		const beforeData: Array<number> = [];
 		const afterData: Array<number> = [];
@@ -2187,26 +2335,18 @@ export function useResonanceLab(host: HostAdapter) {
 
 	/** Re-run the same sweep with the shaper ACTIVE and compare energy before/after. */
 	async function verify(): Promise<void> {
-		const accel = selectedAccel.value ?? accelItems.value[0];
 		const before = result.value;
 		const shaper = appliedFit.value;
-		if (!accel || !before || !shaper) {
+		if (accelItems.value.length === 0 || !before || !shaper) {
 			return;
 		}
-		const activation = await resolveActivationCode(accel);
-		if (!activation.ok) {
-			return;
-		}
-		const activationCode = activation.code;
-		const activationSlot = activation.slot;
 		cancelRequested.value = false;
 		running.value = true;
 		error.value = "";
 		try {
 			await moveToZIfSet();
 			await moveToCenters([before.axis]);
-			const sampleRate = await readAccelRate(accel.id);
-			const { reduction, labels, beforeData, afterData } = await verifyAxis(accel, before, sampleRate, activationCode, activationSlot);
+			const { reduction, labels, beforeData, afterData } = await verifyAxis(before);
 			verifyResult.value = { reduction, before: { labels, data: beforeData }, after: afterData, shaper };
 		} catch (e) {
 			if (e instanceof MeasurementCancelledError) {
@@ -2226,17 +2366,10 @@ export function useResonanceLab(host: HostAdapter) {
 	 * this covers the whole set that was originally selected in one go.
 	 */
 	async function verifyMulti(): Promise<void> {
-		const accel = selectedAccel.value ?? accelItems.value[0];
 		const shaper = appliedFit.value;
-		if (!accel || !shaper || multiResults.value.length === 0) {
+		if (accelItems.value.length === 0 || !shaper || multiResults.value.length === 0) {
 			return;
 		}
-		const activation = await resolveActivationCode(accel);
-		if (!activation.ok) {
-			return;
-		}
-		const activationCode = activation.code;
-		const activationSlot = activation.slot;
 		cancelRequested.value = false;
 		running.value = true;
 		error.value = "";
@@ -2244,10 +2377,9 @@ export function useResonanceLab(host: HostAdapter) {
 			await moveToZIfSet();
 			const axes = multiResults.value.map((r) => r.axis);
 			await moveToCenters(axes);
-			const sampleRate = await readAccelRate(accel.id);
 			const perAxis: Array<{ axis: string; reduction: number; labels: Array<number>; beforeData: Array<number>; afterData: Array<number> }> = [];
 			for (const before of multiResults.value) {
-				const { reduction, labels, beforeData, afterData } = await verifyAxis(accel, before, sampleRate, activationCode, activationSlot);
+				const { reduction, labels, beforeData, afterData } = await verifyAxis(before);
 				perAxis.push({ axis: before.axis, reduction, labels, beforeData, afterData });
 			}
 			multiVerifyResult.value = { shaper, perAxis };
@@ -2300,7 +2432,9 @@ export function useResonanceLab(host: HostAdapter) {
 		}
 		return {
 			labels: p.points.map((pt) => pt.speed),
-			series: [{ label: t("profile.energy"), data: p.points.map((pt) => pt.energy), color: "#2196f3" }],
+			series: p.directions.length > 1
+				? p.directions.map((d, i) => ({ label: d.label, data: d.energies, color: i === 0 ? "#2196f3" : "#ff9800" }))
+				: [{ label: t("profile.energy"), data: p.points.map((pt) => pt.energy), color: "#2196f3" }],
 		};
 	});
 	const profileVerdict = computed(() => {
@@ -2308,14 +2442,16 @@ export function useResonanceLab(host: HostAdapter) {
 		if (!p) {
 			return null;
 		}
+		const ranges = p.goodRanges.map((r) => (r.from === r.to ? `${r.from}` : `${r.from}–${r.to}`)).join(", ");
+		const good = t("profile.goodRanges", { ranges });
 		if (p.problems.length === 0) {
-			return { color: "success", icon: "mdi-check-decagram", headline: t("profile.clean"), detail: t("profile.cleanDetail") };
+			return { color: "success", icon: "mdi-check-decagram", headline: t("profile.clean"), detail: `${t("profile.cleanDetail")} ${good}` };
 		}
 		return {
 			color: "warning",
 			icon: "mdi-speedometer",
 			headline: t("profile.problems", { speeds: p.problems.map((x) => `${x.speed} mm/s`).join(", ") }),
-			detail: t("profile.problemsDetail", { quiet: p.quietest.slice(0, 3).map((x) => `${x.speed} mm/s`).join(", ") }),
+			detail: good,
 		};
 	});
 
@@ -2491,35 +2627,6 @@ export function useResonanceLab(host: HostAdapter) {
 		};
 	}));
 
-	/**
-	 * Combined shaper recommendation across every axis that found a resonance - RRF's M593 shaper
-	 * applies machine-wide, so with 2+ axes this is the actual decision, not each axis's own best.
-	 * Needs at least two axes with a recommendation; otherwise there's nothing to combine.
-	 */
-	function computeCombinedRec(entries: Array<MultiAxisResult>): CombinedRecommendationResult | null {
-		const withPeaks = entries.filter((e) => e.analysis.recommendation);
-		if (withPeaks.length < 2) {
-			return null;
-		}
-		// Feed the strongest measured peak's damping ratio across all axes into the fit - the same guard
-		// the single-axis pipeline uses (pipeline.ts).
-		let strongest: { power: number; dampingRatio?: number } | undefined;
-		for (const e of withPeaks) {
-			const p = e.analysis.peaks[0];
-			if (p && (!strongest || p.power > strongest.power)) {
-				strongest = p;
-			}
-		}
-		const zeta = strongest?.dampingRatio;
-		return findBestShaperCombined(
-			withPeaks.map((e) => ({ axis: e.axis, freqBins: e.analysis.spectrum.freqs, psd: e.analysis.normalized })),
-			{
-				dampingRatio: zeta && zeta >= 0.02 && zeta <= 0.3 ? zeta : undefined,
-				minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq,
-			},
-		);
-	}
-
 	/** Presentation for the "recommended for all axes" row: display name, per-axis reduction, agreement. */
 	const combinedSummary = computed(() => {
 		const c = combinedRec.value;
@@ -2544,7 +2651,10 @@ export function useResonanceLab(host: HostAdapter) {
 			return;
 		}
 		selectedAxis.value = r.axis;
-		result.value = { axis: r.axis, when: new Date(), source: t("multi.fromOverlay", { axis: r.axis }), analysis: r.analysis, capture: r.capture };
+		result.value = {
+			axis: r.axis, when: new Date(), source: t("multi.fromOverlay", { axis: r.axis }), analysis: r.analysis, capture: r.capture,
+			accelId: r.accelId, positions: r.positions,
+		};
 		overlay.value = r.analysis.recommendation?.best.name ?? "mzv";
 		chartMode.value = "spectrum";
 		// appliedFit is deliberately left alone: it tracks what's actually active on the machine (RRF's
@@ -2564,13 +2674,13 @@ export function useResonanceLab(host: HostAdapter) {
 	 *  requestAnimationFrame: that stops firing while a phone's browser is in the background. */
 	const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-	async function parse(csvText: string, freqRange?: { minFreq: number; maxFreq: number }) {
+	async function parse(csvText: string, options: AnalyseOptions = { dampingRatio: dampingOverride() }, checkDrift = false) {
 		await yieldToUi();
 		const capture = parseAccelCsv(csvText);
 		await yieldToUi();
 		return {
 			capture,
-			analysis: analyseCapture(capture, freqRange),
+			analysis: analyseCapture(capture, options, { checkDrift }),
 		};
 	}
 
@@ -2718,10 +2828,10 @@ export function useResonanceLab(host: HostAdapter) {
 			if (sweeps.length > 1) {
 				const collected: Array<{ axis: string } & Awaited<ReturnType<typeof parse>>> = [];
 				for (const s of sweeps) {
-					collected.push({ axis: s.axis, ...await parse(await downloadRemote(s.name), { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq }) });
+					collected.push({ axis: s.axis, ...await parse(await downloadRemote(s.name), sweepFitOptions(), true) });
 				}
 				multiResults.value = collected.map((c) => ({ axis: c.axis, analysis: c.analysis, capture: c.capture }));
-				combinedRec.value = computeCombinedRec(multiResults.value);
+				combinedRec.value = combinedRecommendation(multiResults.value, sweepFitOptions());
 				return;
 			}
 			const one = picks[0];
@@ -2730,8 +2840,8 @@ export function useResonanceLab(host: HostAdapter) {
 			}
 			// The CSV itself carries no record of what sweep range captured it - the current Start/End
 			// (Hz) controls are the best available approximation, so only apply them for a sweep capture.
-			const freqRange = one.kind === "sweep" ? { minFreq: adv.value.startFreq, maxFreq: adv.value.endFreq } : undefined;
-			finish(await parse(await downloadRemote(one.name), freqRange), one.name);
+			const options = one.kind === "sweep" ? sweepFitOptions() : { dampingRatio: dampingOverride() };
+			finish(await parse(await downloadRemote(one.name), options, one.kind === "sweep"), one.name);
 		} catch (e) {
 			error.value = (e as Error).message || String(e);
 		} finally {
@@ -2781,6 +2891,169 @@ export function useResonanceLab(host: HostAdapter) {
 		};
 	});
 
+	// ── Re-fit, warnings ─────────────────────────────────────────────────────────
+	const canRefit = computed(() => !running.value && (result.value !== null || multiResults.value.length > 0));
+
+	/** Fit the spectra on screen again with the typed damping ratio (blank = measured). Nothing moves. */
+	function refit(): void {
+		const zeta = dampingOverride();
+		if (result.value) {
+			result.value = { ...result.value, analysis: refitAnalysis(result.value.analysis, zeta) };
+			overlay.value = result.value.analysis.recommendation?.best.name ?? "mzv";
+		}
+		if (multiResults.value.length > 0) {
+			multiResults.value = multiResults.value.map((r) => ({ ...r, analysis: refitAnalysis(r.analysis, zeta) }));
+			combinedRec.value = combinedRecommendation(multiResults.value, multiResults.value[0].analysis.fitOptions);
+		}
+	}
+
+	/** The shaper on screen sits at the top of the searched range, so a better one may lie above it. */
+	const searchLimitWarning = computed(() => {
+		const fit = result.value
+			? rec.value?.allShapers.find((s) => s.name === overlay.value) ?? rec.value?.best
+			: combinedRec.value?.best;
+		return fit?.atSearchLimit ? t("results.atLimit", { hz: Math.round(fit.freq) }) : "";
+	});
+
+	/** Recording problems behind whatever result is on screen. */
+	const healthWarnings = computed(() => {
+		const text = (issues: Array<HealthIssue> | undefined, where: string): Array<string> => (issues ?? []).map((i) => {
+			const message = t(`health.${i.kind}`, { axis: i.axis ?? "" });
+			return where ? `${where}: ${message}` : message;
+		});
+		if (result.value) {
+			return text(result.value.analysis.health, "");
+		}
+		if (multiResults.value.length > 0) {
+			return multiResults.value.flatMap((r) => text(r.analysis.health, t("health.axisRun", { axis: r.axis })));
+		}
+		if (beltResult.value) {
+			return beltResult.value.health.flatMap((i) => text([i], t(`belts.belt${i.belt}`)));
+		}
+		return [
+			...text(orientationResult.value?.health, ""),
+			...text(profileResult.value?.health, ""),
+			...text(motorResult.value?.health, ""),
+		];
+	});
+
+	const orientationNotes = computed(() => (orientationResult.value?.solution.issues ?? [])
+		.map((i) => t(`orientation.issue.${i.kind}`, { axis: i.axis ?? "" })));
+
+	/** Where each test position resonated, for a result that is the worst case of several. */
+	const positionNotes = computed(() => {
+		const list = (positions: Array<TestPosition> | undefined, axis: string): Array<string> => (positions ? [t("positions.summary", {
+			axis, list: positions.map((p) => `(${p.x}, ${p.y}) ${p.peak === null ? "–" : `${p.peak.toFixed(1)} Hz`}`).join(" · "),
+		})] : []);
+		return result.value ? list(result.value.positions, result.value.axis)
+			: multiResults.value.flatMap((r) => list(r.positions, r.axis));
+	});
+
+	/** The belt comparison as a table: matched peaks and their gap, and the lopsided ranges. */
+	const beltPeakRows = computed(() => (beltResult.value?.peakPairs ?? []).map((p) => ({
+		a: p.freqA === null ? "–" : `${p.freqA.toFixed(1)} Hz`,
+		b: p.freqB === null ? "–" : `${p.freqB.toFixed(1)} Hz`,
+		gap: p.freqA !== null && p.freqB !== null ? `${Math.abs(p.freqA - p.freqB).toFixed(1)} Hz` : t("belts.unpaired"),
+	})));
+	const beltImbalanceNotes = computed(() => (beltResult.value?.imbalance ?? []).map((r) => t("belts.imbalance", {
+		from: Math.round(r.from), to: Math.round(r.to), belt: t(`belts.belt${r.louder}`),
+		ratio: r.ratio > 10 ? ">10" : r.ratio.toFixed(1),
+	})));
+
+	// ── Saved results ────────────────────────────────────────────────────────────
+	const savedResults = ref<Array<SavedResult>>(loadSavedResults());
+	const savedDialog = ref(false);
+	const saveName = ref("");
+	const comparePicks = ref<Array<string>>([]);
+
+	/** What is on screen, in the shape that can be saved, compared and drawn. Null when there's no chart. */
+	function snapshotOfView(): ResultSnapshot | null {
+		const hz = "Frequency (Hz)";
+		const spectrum = (labels: Array<number>, series: ResultSnapshot["series"], notes: Array<string>): ResultSnapshot => ({
+			kind: "spectrum", xTitle: hz, yTitle: "Vibration (normalised)", labels, series, notes,
+		});
+		if (verifyResult.value) {
+			const v = verifyResult.value;
+			return spectrum(v.before.labels,
+				[{ label: t("results.before"), data: v.before.data }, { label: t("results.after", { shaper: SHAPER_DISPLAY_NAMES[v.shaper.name], freq: v.shaper.freq.toFixed(1) }), data: v.after }],
+				[t("results.verified", { shaper: SHAPER_DISPLAY_NAMES[v.shaper.name], freq: v.shaper.freq.toFixed(1), reduction: (v.reduction * 100).toFixed(0) })]);
+		}
+		if (result.value) {
+			const { analysis, axis } = result.value;
+			const { minFreq = 0, maxFreq = 200 } = analysis.fitOptions;
+			const bins = Array.from(analysis.spectrum.freqs.keys()).filter((i) => analysis.spectrum.freqs[i] >= minFreq && analysis.spectrum.freqs[i] <= maxFreq);
+			return spectrum(bins.map((i) => Math.round(analysis.spectrum.freqs[i] * 10) / 10),
+				[{ label: `${axis} axis`, data: bins.map((i) => analysis.normalized[i]) }],
+				verdict.value ? [verdict.value.headline, verdict.value.detail] : []);
+		}
+		if (multiVerifyChart.value || multiChart.value) {
+			const chart = multiVerifyChart.value ?? multiChart.value!;
+			const c = combinedSummary.value;
+			return spectrum(chart.labels, chart.series, c ? [t("multi.combined", { shaper: c.display, freq: c.freq.toFixed(1) })] : []);
+		}
+		if (beltChart.value && beltVerdict.value) {
+			return { kind: "belts", xTitle: hz, yTitle: "Vibration", ...beltChart.value, notes: [beltVerdict.value.headline, beltVerdict.value.detail, ...beltImbalanceNotes.value] };
+		}
+		if (profileChart.value && profileVerdict.value) {
+			return { kind: "profile", xTitle: "Speed (mm/s)", yTitle: "Vibration energy", ...profileChart.value, notes: [profileVerdict.value.headline, profileVerdict.value.detail] };
+		}
+		if (motorChart.value && motorVerdict.value) {
+			return { kind: "motor", xTitle: hz, yTitle: "Displacement (um)", ...motorChart.value, notes: [motorVerdict.value.headline, ...motorFindingRows.value.map((r) => r.text)] };
+		}
+		return null;
+	}
+	const canSaveResult = computed(() => !running.value && snapshotOfView() !== null);
+
+	function keepResults(next: Array<SavedResult>): void {
+		savedResults.value = next;
+		if (!storeSavedResults(next)) {
+			host.notify("warning", "Resonance Lab", t("saved.storageFailed"));
+		}
+	}
+	function saveResult(): void {
+		const snapshot = snapshotOfView();
+		if (!snapshot) {
+			return;
+		}
+		const name = saveName.value.trim() || `${t(`tasks.${method.value}.title`)} ${new Date().toLocaleString()}`;
+		keepResults([makeSavedResult(snapshot, name), ...savedResults.value].slice(0, MAX_SAVED));
+		saveName.value = "";
+		host.notify("success", "Resonance Lab", t("saved.stored", { name }));
+	}
+	function deleteSaved(id: string): void {
+		keepResults(savedResults.value.filter((r) => r.id !== id));
+		comparePicks.value = comparePicks.value.filter((p) => p !== id);
+	}
+	/** Pick up to two; a third pick drops the older one. */
+	function togglePick(id: string): void {
+		comparePicks.value = comparePicks.value.includes(id)
+			? comparePicks.value.filter((p) => p !== id)
+			: [...comparePicks.value, id].slice(-2);
+	}
+	const pickedResults = computed(() => comparePicks.value
+		.map((id) => savedResults.value.find((r) => r.id === id)).filter((r): r is SavedResult => !!r));
+	const comparisonMismatch = computed(() => pickedResults.value.length === 2 && pickedResults.value[0].kind !== pickedResults.value[1].kind);
+	const comparison = computed<ResultSnapshot | null>(() => {
+		const [a, b] = pickedResults.value;
+		if (!a || comparisonMismatch.value) {
+			return null;
+		}
+		return b ? overlayResults(a, b) : a;
+	});
+
+	async function exportImage(source: "view" | "saved"): Promise<void> {
+		const snapshot = source === "saved" ? comparison.value : snapshotOfView();
+		if (!snapshot) {
+			return;
+		}
+		const title = source === "saved" ? pickedResults.value.map((r) => r.name).join(" / ") : t(`tasks.${method.value}.title`);
+		try {
+			await downloadImageReport(snapshot, `Resonance Lab · ${title}`, `resonance-lab-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`);
+		} catch (e) {
+			host.notify("error", "Resonance Lab", (e as Error).message || String(e));
+		}
+	}
+
 	function downloadDiagnostics(): void {
 		const r = result.value;
 		const state: Record<string, unknown> = { method: method.value };
@@ -2819,7 +3092,7 @@ export function useResonanceLab(host: HostAdapter) {
 		}
 		if (orientationResult.value) {
 			const o = orientationResult.value;
-			state.orientation = { iParam: o.solution.iParam, faces: o.solution.faces, conflicts: o.solution.conflicts, coupling: o.coupling };
+			state.orientation = { iParam: o.solution.iParam, faces: o.solution.faces, conflicts: o.solution.conflicts, issues: o.solution.issues, coupling: o.coupling };
 		}
 		if (verifyResult.value) {
 			state.verify = { reduction: verifyResult.value.reduction };
@@ -3215,6 +3488,31 @@ export function useResonanceLab(host: HostAdapter) {
 
 	return {
 		model,
+		accelByAxis,
+		setAxisAccel,
+		axisAccelRows,
+		accelChoices,
+		positionModeItems,
+		isCoreKinematics,
+		canRefit,
+		refit,
+		searchLimitWarning,
+		healthWarnings,
+		orientationNotes,
+		positionNotes,
+		beltPeakRows,
+		beltImbalanceNotes,
+		savedResults,
+		savedDialog,
+		saveName,
+		comparePicks,
+		togglePick,
+		saveResult,
+		canSaveResult,
+		deleteSaved,
+		comparison,
+		comparisonMismatch,
+		exportImage,
 		reload,
 		aboutOpen,
 		autoCheck,

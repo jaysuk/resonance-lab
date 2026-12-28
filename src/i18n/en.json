@@ -29,7 +29,13 @@
 		"diagnostics": "Download diagnostics report",
 		"about": "About, updates & diagnostics",
 		"zHeight": "Z height (mm)",
-		"motor": "Motor"
+		"motor": "Motor",
+		"dampingOverride": "Damping ratio",
+		"dampingHint": "Design the shaper with this damping ratio instead of the measured one. Leave blank to use the measurement.",
+		"positions": "Test positions",
+		"customPositions": "Positions, one X,Y per line",
+		"axisAccelerometer": "{axis} accelerometer",
+		"profileMotors": "Each motor separately"
 	},
 	"update": {
 		"available": "Resonance Lab {version} is available.",
@@ -65,7 +71,13 @@
 		"apply": "Apply M955",
 		"applied": "Orientation applied (I{i}). Add the M955 I parameter to config.g to keep it.",
 		"save": "Save to config.g",
-		"wiringMissing": "This accelerometer's wiring isn't recorded anywhere yet — run this check with it active, then save it, before measuring or applying an orientation."
+		"wiringMissing": "This accelerometer's wiring isn't recorded anywhere yet — run this check with it active, then save it, before measuring or applying an orientation.",
+		"issue": {
+			"noMotion": "No movement was seen on the {axis} test move. Check that the accelerometer is on the part that moves in {axis}.",
+			"derived": "The {axis} move did not reach this accelerometer, so that direction was worked out from the other move and gravity.",
+			"vertical": "The {axis} move showed up on the vertical channel. Check the mounting is level and rigid.",
+			"mirrored": "The readings are mirrored, which no mounting can produce. Check the move directions and the accelerometer's wiring, then run the check again."
+		}
 	},
 	"belts": {
 		"notCoreXY": "Belt comparison needs CoreXY-style kinematics (diagonal belt paths). Your machine reports a different kinematics type.",
@@ -79,14 +91,20 @@
 		"tension": "Likely tension imbalance ({sim}% similar shape)",
 		"tensionDetail": "The spectra share a shape but {louder} carries {ratio}× the vibration energy — adjust belt tension and re-run.",
 		"mismatch": "Belt paths behave differently ({sim}% similar)",
-		"mismatchDetail": "Different resonances ({peakA} vs {peakB} Hz) point at a mechanical difference — check pulleys, idlers and belt paths, not just tension."
+		"mismatchDetail": "Different resonances ({peakA} vs {peakB} Hz) point at a mechanical difference — check pulleys, idlers and belt paths, not just tension.",
+		"peaksTitle": "Matched peaks",
+		"gap": "Gap",
+		"unpaired": "one belt only",
+		"imbalance": "{from}–{to} Hz: {belt} vibrates {ratio}× as much as the other."
 	},
 	"profile": {
 		"energy": "Vibration energy",
 		"clean": "No problem speeds found",
 		"cleanDetail": "Vibration stays near the baseline across the tested speed range.",
 		"problems": "Avoid printing at: {speeds}",
-		"problemsDetail": "These speeds excite a resonance (≥2× the baseline). Quietest tested speeds: {quiet}."
+		"problemsDetail": "These speeds excite a resonance (≥2× the baseline). Quietest tested speeds: {quiet}.",
+		"goodRanges": "Good speed ranges (mm/s): {ranges}.",
+		"noSpeeds": "None of those speeds can be reached in the space available. Lower the speeds."
 	},
 	"motor": {
 		"clean": "No motor issues found",
@@ -301,7 +319,11 @@
 		"spectrogram": "Spectrogram",
 		"samples": "{count} samples {'@'} {rate} Hz",
 		"peak": "peak {freq} Hz",
-		"showChannels": "Show X/Y/Z channels"
+		"showChannels": "Show X/Y/Z channels",
+		"atLimit": "The best shaper sits at the top of the searched range ({hz} Hz), so a better one may lie above it. Raise End (Hz) and measure again.",
+		"refit": "Re-fit",
+		"saveResult": "Save result",
+		"image": "Image report"
 	},
 	"panel": {
 		"ready": "Accelerometer ready",
@@ -347,8 +369,8 @@
 		},
 		"profile": {
 			"title": "Vibration vs speed",
-			"blurb": "Runs the axis at a range of speeds and measures vibration at each one, flagging the speed bands that excite a resonance so you can avoid them in your slicer.",
-			"run": "Constant-speed passes on the selected axis · all axes must be homed"
+			"blurb": "Runs the axis (on CoreXY, each motor's diagonal) at a range of speeds and measures the vibration while at speed, flagging the speed bands that excite a resonance so you can avoid them in your slicer.",
+			"run": "Constant-speed passes, out and back · all axes must be homed"
 		},
 		"axescheck": {
 			"title": "Accelerometer orientation",
@@ -384,5 +406,32 @@
 			"run": "Runs the G-code you supply with the recorder armed around it"
 		}
 	},
-	"captureTimeout": "The accelerometer never reported a completed recording — check that it is configured and reachable, then try again."
+	"captureTimeout": "The accelerometer never reported a completed recording — check that it is configured and reachable, then try again.",
+	"health": {
+		"flat": "Channel {axis} never changes. Check the accelerometer and its wiring; this result can't be trusted.",
+		"clipped": "Channel {axis} hit the end of the accelerometer's range. Vibration was larger than it can measure.",
+		"gravity": "At rest the accelerometer does not read about 1 g. Check its resolution setting, wiring and the sensor itself.",
+		"drift": "The reading wandered during the recording. Check that the accelerometer is bolted down firmly and its cable isn't pulling on it.",
+		"invalid": "The recording contains values that are not numbers.",
+		"axisRun": "{axis} axis"
+	},
+	"positions": {
+		"centre": "Centre only",
+		"five": "Centre + 4 points",
+		"custom": "My own list",
+		"invalid": "Enter the test positions as one X,Y pair per line.",
+		"summary": "{axis} by position: {list}"
+	},
+	"saved": {
+		"open": "Saved results",
+		"title": "Saved results",
+		"empty": "Nothing saved yet. Measure something, then use Save result.",
+		"name": "Name (optional)",
+		"hint": "Pick one to view it, or two to compare them.",
+		"mismatch": "These are different kinds of measurement, so they can't be drawn together.",
+		"delete": "Delete",
+		"close": "Close",
+		"stored": "Saved as “{name}”.",
+		"storageFailed": "The browser would not store the result, so it will be lost on reload."
+	}
 }

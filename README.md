@@ -15,7 +15,15 @@ download the ZIP and install it via **Settings → General → Plugins → Insta
   tool-changer. On **3.7.0-rc.1** the plugin instead reactivates the right accelerometer before every
   single measurement automatically (that release supports only one active accelerometer
   machine-wide; **3.7.0-rc.1+1** raised it to 10 at once).
-- **Analyse** — compute power spectral density, find resonance peaks, compare belts, flag anomalies,
+- **Check the recording** — a dead or clipped channel, gravity far from 1 g, or a sensor shifting on
+  its mount is reported beside the result instead of being analysed in silence.
+- **Test positions and accelerometers** — sweep from several points and fit the worst case, and give
+  each axis its own accelerometer (toolhead for X, bed for Y) with one shaper fitted to both.
+- **Keep and compare** — save named results (they survive a reload), overlay any two, re-fit with a
+  damping ratio of your own without moving anything, and export a result as a picture.
+- **Analyse** — compute power spectral density, find resonance peaks, compare belts (matched peaks,
+  their gaps, and the ranges where one belt is stronger), profile vibration against speed (at speed
+  only, each CoreXY motor separately, with good speed ranges), flag anomalies,
   and measure motor quality (vibration at multiples of a motor's own full-step frequency, isolating
   the motor and driver from the machine's structural response).
 - **Recommend** — suggest the input-shaper type and frequency (`M593`) that removes the most

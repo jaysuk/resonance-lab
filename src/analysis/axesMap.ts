@@ -19,7 +19,14 @@ export interface BurstResult {
 	coupling: number;
 	/** Pre-motion DC per channel (gravity vector, in g). */
 	dc: Array<number>;
+	/** False when no channel ever left its noise floor - `channel`/`sign` then mean nothing. */
+	moved?: boolean;
+	/** Burst RMS (g) on the dominant channel, to compare one test move against the other. */
+	strength?: number;
 }
+
+/** A departure from rest smaller than this (g) is noise, not a test move. */
+const MIN_MOTION_G = 0.04;
 
 /** Analyse one test-move capture: dominant chip channel, sign of the first burst, gravity DC. */
 export function analyzeAxisBurst(capture: AccelCapture): BurstResult {
@@ -33,17 +40,10 @@ export function analyzeAxisBurst(capture: AccelCapture): BurstResult {
 		}
 		return s / preN;
 	});
-	const dcMean = chans.map((arr) => {
-		let s = 0;
-		for (let i = 0; i < n; i++) {
-			s += arr[i];
-		}
-		return s / Math.max(1, n);
-	});
 	const noiseRms = chans.map((arr, c) => {
 		let s = 0;
 		for (let i = 0; i < preN; i++) {
-			s += (arr[i] - dcMean[c]) ** 2;
+			s += (arr[i] - dc[c]) ** 2;
 		}
 		return Math.sqrt(s / preN) || 0.01;
 	});
@@ -51,7 +51,7 @@ export function analyzeAxisBurst(capture: AccelCapture): BurstResult {
 	// Onset: first sample where any channel leaves its noise floor decisively.
 	let onset = -1;
 	for (let i = preN; i < n && onset < 0; i++) {
-		if (chans.some((arr, c) => Math.abs(arr[i] - dcMean[c]) > 5 * noiseRms[c])) {
+		if (chans.some((arr, c) => Math.abs(arr[i] - dc[c]) > Math.max(MIN_MOTION_G, 5 * noiseRms[c]))) {
 			onset = i;
 		}
 	}
@@ -59,7 +59,7 @@ export function analyzeAxisBurst(capture: AccelCapture): BurstResult {
 	const windowRms = (from: number, count: number) => chans.map((arr, c) => {
 		let s = 0;
 		for (let i = from; i < Math.min(n, from + count); i++) {
-			s += (arr[i] - dcMean[c]) ** 2;
+			s += (arr[i] - dc[c]) ** 2;
 		}
 		return Math.sqrt(s / Math.max(1, count));
 	});
@@ -76,7 +76,7 @@ export function analyzeAxisBurst(capture: AccelCapture): BurstResult {
 		let mean = 0;
 		const count = Math.min(5, n - onset);
 		for (let i = onset; i < onset + count; i++) {
-			mean += chans[domIdx][i] - dcMean[domIdx];
+			mean += chans[domIdx][i] - dc[domIdx];
 		}
 		sign = mean >= 0 ? 1 : -1;
 	}
@@ -86,6 +86,8 @@ export function analyzeAxisBurst(capture: AccelCapture): BurstResult {
 		sign,
 		coupling: sorted[0] > 0 ? sorted[1] / sorted[0] : 0,
 		dc,
+		moved: onset >= 0,
+		strength: rms[domIdx] ?? 0,
 	};
 }
 
@@ -93,12 +95,26 @@ export interface Face { axis: "X" | "Y" | "Z"; sign: 1 | -1 }
 
 /** Gravity: the chip channel reading ~±1g while stationary is the vertical one. */
 export function detectVerticalAxis(capture: AccelCapture, dc: Array<number>): { channel: string; sign: 1 | -1 } | null {
+	let best = -1;
 	for (let i = 0; i < dc.length; i++) {
-		if (Math.abs(dc[i]) > 0.7) {
-			return { channel: capture.axes[i] ?? "?", sign: dc[i] > 0 ? 1 : -1 };
+		if (Math.abs(dc[i]) > 0.7 && (best < 0 || Math.abs(dc[i]) > Math.abs(dc[best]))) {
+			best = i;
 		}
 	}
-	return null;
+	return best < 0 ? null : { channel: capture.axes[best] ?? "?", sign: dc[best] > 0 ? 1 : -1 };
+}
+
+/**
+ * Why a reading can't be trusted (or, for `derived`, how it was completed):
+ *  - `noMotion`: that machine axis's test move was never seen;
+ *  - `derived`: the same, but the other move and gravity were enough to complete the answer;
+ *  - `vertical`: a horizontal move showed up on the channel that carries gravity;
+ *  - `mirrored`: the three measured directions are not right-handed, which no mounting can produce.
+ */
+export interface OrientationIssue {
+	kind: "noMotion" | "derived" | "vertical" | "mirrored";
+	/** The machine axis concerned (not set for `mirrored`). */
+	axis?: "X" | "Y";
 }
 
 export interface OrientationSolution {
@@ -110,6 +126,7 @@ export interface OrientationSolution {
 	conflicts: Array<string>;
 	/** Human summary lines: "Chip X -> machine -Y" etc. */
 	summary: Array<string>;
+	issues: Array<OrientationIssue>;
 }
 
 const VEC: Record<"X" | "Y" | "Z", Array<number>> = { X: [1, 0, 0], Y: [0, 1, 0], Z: [0, 0, 1] };
@@ -120,15 +137,38 @@ export function solveOrientation(
 ): OrientationSolution {
 	const faces: Partial<Record<string, Face>> = {};
 	const conflicts: Array<string> = [];
-	for (const [machineAxis, r] of Object.entries(moveResults) as Array<["X" | "Y", BurstResult]>) {
-		if (!r) {
+	const issues: Array<OrientationIssue> = [];
+	const moves = (Object.entries(moveResults) as Array<["X" | "Y", BurstResult]>).filter(([, r]) => r);
+	const unseen = new Set<"X" | "Y">(moves.filter(([, r]) => r.moved === false).map(([axis]) => axis));
+	// Two moves on one channel: when one is far weaker it is just frame coupling leaking through from a
+	// move the sensor doesn't really see (a toolhead sensor on a bed-slinger's bed axis).
+	const seen = moves.filter(([axis]) => !unseen.has(axis));
+	if (seen.length === 2 && seen[0][1].channel === seen[1][1].channel) {
+		const [a, b] = [seen[0][1].strength ?? 0, seen[1][1].strength ?? 0];
+		if (Math.min(a, b) < 0.35 * Math.max(a, b)) {
+			unseen.add(a < b ? seen[0][0] : seen[1][0]);
+		}
+	}
+	let blocked = false;
+	for (const [machineAxis, r] of moves) {
+		if (unseen.has(machineAxis)) {
 			continue;
 		}
-		if (faces[r.channel]) {
+		if (gravity && r.channel === gravity.channel) {
+			issues.push({ kind: "vertical", axis: machineAxis });
+			blocked = true;
+		} else if (faces[r.channel]) {
 			conflicts.push(machineAxis); // same chip channel claimed twice -> frame coupling
+			blocked = true;
 		} else {
 			faces[r.channel] = { axis: machineAxis, sign: r.sign };
 		}
+	}
+	// One unseen axis is fine as long as the other move and gravity are both there.
+	const derivable = gravity !== null && unseen.size === 1 && moves.length === 2 && !blocked;
+	for (const axis of unseen) {
+		issues.push({ kind: derivable ? "derived" : "noMotion", axis });
+		blocked = blocked || !derivable;
 	}
 	if (gravity) {
 		faces[gravity.channel] = { axis: "Z", sign: gravity.sign };
@@ -158,15 +198,23 @@ export function solveOrientation(
 			}
 		}
 	};
+	// All three measured: the hardware is right-handed, so chip X x chip Y must be chip Z.
+	if (faces.X && faces.Y && faces.Z) {
+		const expected = vecToFace(cross(axisVec(faces.X)!, axisVec(faces.Y)!));
+		if (!expected || expected.axis !== faces.Z.axis || expected.sign !== faces.Z.sign) {
+			issues.push({ kind: "mirrored" });
+			blocked = true;
+		}
+	}
 	fill("Z", "X", "Y");
 	fill("X", "Y", "Z");
 	fill("Y", "Z", "X");
 
 	const digit = (f: Face) => (f.axis === "X" ? (f.sign > 0 ? 0 : 4) : f.axis === "Y" ? (f.sign > 0 ? 1 : 5) : f.sign > 0 ? 2 : 6);
-	const iParam = faces.Z && faces.X ? `${digit(faces.Z)}${digit(faces.X)}` : null;
+	const iParam = !blocked && faces.Z && faces.X ? `${digit(faces.Z)}${digit(faces.X)}` : null;
 	const summary = chips.map((ch) => {
 		const f = faces[ch];
 		return `Chip ${ch} → ${f ? `machine ${f.sign > 0 ? "+" : "−"}${f.axis}` : "?"}`;
 	});
-	return { faces, iParam, conflicts, summary };
+	return { faces, iParam, conflicts, summary, issues };
 }

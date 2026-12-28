@@ -5,7 +5,8 @@
  * changes the shape itself.
  */
 import { parseAccelCsv, type AccelCapture } from "../capture/csv";
-import { findPeaks } from "./peaks";
+import { checkHealth, type HealthIssue } from "./health";
+import { findPeaks, type ResonancePeak } from "./peaks";
 import { welchPsd } from "./spectrum";
 
 export type BeltVerdict = "matched" | "tension" | "mismatch";
@@ -21,6 +22,85 @@ export interface BeltComparison {
 	peakA: number;
 	peakB: number;
 	verdict: BeltVerdict;
+	/** Main peaks of the two belts matched up by frequency; one side is null for a peak only one belt has. */
+	peakPairs: Array<BeltPeakPair>;
+	/** Frequency ranges where one belt vibrates far more than the other. */
+	imbalance: Array<BeltImbalance>;
+	/** Recording problems, per belt. */
+	health: Array<HealthIssue & { belt: "A" | "B" }>;
+}
+
+export interface BeltPeakPair {
+	freqA: number | null;
+	freqB: number | null;
+}
+
+export interface BeltImbalance {
+	from: number;
+	to: number;
+	louder: "A" | "B";
+	/** Power of the louder belt over the other, across the range. */
+	ratio: number;
+}
+
+/** Peaks further apart than this (Hz) are not the same resonance. */
+const PAIR_LIMIT_HZ = 10;
+const IMBALANCE_WINDOW_HZ = 5;
+
+/** Match each belt's main peaks, closest pairs first, so one outlier can't steal another's partner. */
+function pairPeaks(a: Array<ResonancePeak>, b: Array<ResonancePeak>): Array<BeltPeakPair> {
+	const candidates = a.flatMap((pa) => b.map((pb) => ({ pa, pb, gap: Math.abs(pa.freq - pb.freq) })))
+		.filter((c) => c.gap <= PAIR_LIMIT_HZ)
+		.sort((x, y) => x.gap - y.gap);
+	const used = new Set<ResonancePeak>();
+	const pairs: Array<BeltPeakPair> = [];
+	for (const c of candidates) {
+		if (!used.has(c.pa) && !used.has(c.pb)) {
+			used.add(c.pa).add(c.pb);
+			pairs.push({ freqA: c.pa.freq, freqB: c.pb.freq });
+		}
+	}
+	pairs.push(...a.filter((p) => !used.has(p)).map((p) => ({ freqA: p.freq, freqB: null })));
+	pairs.push(...b.filter((p) => !used.has(p)).map((p) => ({ freqA: null, freqB: p.freq })));
+	return pairs.sort((x, y) => (x.freqA ?? x.freqB!) - (y.freqA ?? y.freqB!));
+}
+
+/** Windows where one belt carries at least twice the other's power, merged into ranges. */
+function findImbalance(freqs: Float64Array, a: Float64Array, b: Float64Array, n: number): Array<BeltImbalance> {
+	const windows: Array<{ from: number; to: number; a: number; b: number }> = [];
+	for (let i = 0; i < n; i++) {
+		let w = windows[windows.length - 1];
+		if (!w || freqs[i] >= w.from + IMBALANCE_WINDOW_HZ) {
+			w = { from: freqs[i], to: freqs[i], a: 0, b: 0 };
+			windows.push(w);
+		}
+		w.to = freqs[i];
+		w.a += a[i];
+		w.b += b[i];
+	}
+	// Ignore windows with next to nothing in them: a ratio of two noise floors means nothing.
+	const floor = windows.reduce((max, w) => Math.max(max, w.a, w.b), 0) * 0.05;
+	const ranges: Array<{ from: number; to: number; louder: "A" | "B"; a: number; b: number }> = [];
+	let previous = -2;
+	windows.forEach((w, i) => {
+		if (Math.max(w.a, w.b) <= floor || Math.max(w.a, w.b) < 2 * Math.min(w.a, w.b)) {
+			return;
+		}
+		const louder = w.a > w.b ? "A" : "B";
+		const last = ranges[ranges.length - 1];
+		if (last && previous === i - 1 && last.louder === louder) {
+			last.to = w.to;
+			last.a += w.a;
+			last.b += w.b;
+		} else {
+			ranges.push({ from: w.from, to: w.to, louder, a: w.a, b: w.b });
+		}
+		previous = i;
+	});
+	return ranges.map((r) => ({
+		from: r.from, to: r.to, louder: r.louder,
+		ratio: r.louder === "A" ? r.a / Math.max(r.b, 1e-30) : r.b / Math.max(r.a, 1e-30),
+	}));
 }
 
 function bandOf(capture: AccelCapture, minFreq: number, maxFreq: number): { freqs: Float64Array; psd: Float64Array } {
@@ -138,7 +218,16 @@ export function compareBelts(a: AccelCapture, b: AccelCapture, maxFreq = 200, mi
 			? "tension"
 			: "mismatch";
 
-	return { freqs: A.freqs, psdA: A.psd, psdB, similarity, energyRatio, peakA, peakB, verdict };
+	const main = (peaks: Array<ResonancePeak>) => peaks.filter((p) => p.relative >= 0.1).slice(0, 5);
+	const health = ([["A", a], ["B", b]] as const).flatMap(([belt, capture]) => (
+		checkHealth(capture, { checkDrift: true }).map((issue) => ({ ...issue, belt }))));
+
+	return {
+		freqs: A.freqs, psdA: A.psd, psdB, similarity, energyRatio, peakA, peakB, verdict,
+		peakPairs: pairPeaks(main(peaksA), main(peaksB)),
+		imbalance: findImbalance(A.freqs, A.psd, psdB, n),
+		health,
+	};
 }
 
 /** Convenience: compare straight from two capture CSV texts. */

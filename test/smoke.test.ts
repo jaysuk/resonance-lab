@@ -5,7 +5,8 @@ import { analyseCapture } from "../src/analysis/pipeline";
 import { parseAccelCsv } from "../src/capture/csv";
 import ResonanceLabPage from "../src/ui37/ResonanceLabPage.vue";
 import SummaryPanel from "../src/ui37/SummaryPanel.vue";
-import { lastResult, measurementRunning, method, motorTuneResult, selectedMotor } from "../src/state";
+import { beltResult, lastResult, measurementRunning, method, motorTuneResult, selectedMotor } from "../src/state";
+import { compareBelts } from "../src/analysis/belts";
 
 /** Non-core-kinematics model with a single tunable Z motor, for the motortune firmware gate tests. */
 function tuneModel(firmwareVersion: string) {
@@ -429,5 +430,41 @@ describe("Resonance Lab smoke", () => {
 			method.value = "sweep";
 			wrapper.unmount();
 		}
+	});
+});
+
+describe("Resonance Lab result extras", () => {
+	const ready = () => {
+		setConnected(true);
+		setModel(loadObjectModel({ boards: [{ shortName: "MB6HC", accelerometer: { points: 0, runs: 0 } }] }));
+	};
+
+	it("shows recording warnings and the re-fit and save tools with a result", () => {
+		ready();
+		method.value = "sweep";
+		const capture = parseAccelCsv(accelCsv3(45));
+		capture.channels[1].fill(0);
+		lastResult.value = { axis: "X", when: new Date(), source: "test", analysis: analyseCapture(capture), capture };
+		const wrapper = mountInDwc(ResonanceLabPage);
+		expect(wrapper.text()).toContain("resonanceLab.health.flat");
+		expect(wrapper.text()).toContain("resonanceLab.results.refit");
+		expect(wrapper.text()).toContain("resonanceLab.results.saveResult");
+		wrapper.unmount();
+		lastResult.value = null;
+	});
+
+	it("saves a result and lists it in the saved dialog", async () => {
+		ready();
+		method.value = "belts";
+		beltResult.value = compareBelts(parseAccelCsv(accelCsv3(40)), parseAccelCsv(accelCsv3(48)), 100, 15);
+		const wrapper = mountInDwc(ResonanceLabPage);
+		expect(wrapper.text()).toContain("resonanceLab.belts.peaksTitle");
+		const button = (key: string) => wrapper.findAll("button").find((b) => b.text().includes(key))!;
+		await button("resonanceLab.results.saveResult").trigger("click");
+		await button("resonanceLab.saved.open").trigger("click");
+		expect(document.body.innerHTML).toContain("resonanceLab.saved.hint");
+		wrapper.unmount();
+		beltResult.value = null;
+		method.value = "sweep";
 	});
 });

@@ -13,6 +13,7 @@
 			<v-icon size="large" class="me-1">mdi-sine-wave</v-icon>
 			<span class="text-subtitle-1 font-weight-medium">{{ $t("plugins.resonanceLab.title") }}</span>
 			<v-spacer />
+			<v-btn variant="text" @click="savedDialog = true" prepend-icon="mdi-bookmark-multiple-outline">{{ $t("plugins.resonanceLab.saved.open") }}</v-btn>
 			<v-btn variant="text" prepend-icon="mdi-folder-open-outline" :disabled="running || !isConnected" @click="openCaptureBrowser">
 				{{ $t("plugins.resonanceLab.controls.captures") }}
 			</v-btn>
@@ -369,6 +370,17 @@
 					</div>
 					<v-textarea v-if="activeTask.params.includes('customMoves')" v-model="adv.customMoves" class="mt-3" density="compact" variant="outlined"
 								rows="4" hide-details :label="$t('plugins.resonanceLab.controls.customMoves')" :disabled="running" />
+					<div v-if="method === 'sweep'" class="d-flex flex-wrap align-center ga-3 mt-3">
+						<v-select v-model="adv.positionMode" :items="positionModeItems" item-title="title" item-value="value" density="compact" variant="outlined" hide-details
+								  style="max-width: 220px" :label="$t('plugins.resonanceLab.controls.positions')" :disabled="running" />
+						<v-select v-for="row in axisAccelRows" :key="row.axis" :model-value="row.value" :items="accelChoices" item-title="title" item-value="value" density="compact" variant="outlined" hide-details
+								  style="max-width: 260px" :label="$t('plugins.resonanceLab.controls.axisAccelerometer', { axis: row.axis })" :disabled="running"
+								  @update:model-value="setAxisAccel(row.axis, $event)" />
+					</div>
+					<v-textarea v-if="method === 'sweep' && adv.positionMode === 'custom'" v-model="adv.customPositions" class="mt-3" density="compact" variant="outlined"
+								rows="3" hide-details :label="$t('plugins.resonanceLab.controls.customPositions')" :disabled="running" />
+					<v-checkbox v-if="method === 'profile' && isCoreKinematics" v-model="adv.profileMotors" density="compact" hide-details
+								:label="$t('plugins.resonanceLab.controls.profileMotors')" :disabled="running" />
 					<div class="text-caption text-medium-emphasis mt-2">
 						{{ $t(`plugins.resonanceLab.tasks.${method}.run`) }} · {{ $t("plugins.resonanceLab.durationLabel", { dur: durationEstimate }) }}
 						<template v-if="method === 'motor' && motorFreqHint"> · {{ motorFreqHint }} full-step</template>
@@ -484,6 +496,25 @@
 				<template v-if="method === 'motortune' && !running">
 					<v-alert v-for="(note, i) in tuneLockNotes" :key="`lock${i}`" type="warning" variant="tonal" density="compact" class="mb-3">{{ note }}</v-alert>
 				</template>
+				<template v-if="!loadingCapture && !running">
+					<v-alert v-for="(note, i) in healthWarnings" :key="`health${i}`" type="warning" variant="tonal" density="compact" class="mb-2">{{ note }}</v-alert>
+					<v-alert v-if="searchLimitWarning" type="warning" variant="tonal" density="compact" class="mb-2">{{ searchLimitWarning }}</v-alert>
+					<v-alert v-for="(note, i) in positionNotes" :key="`pos${i}`" type="info" variant="tonal" density="compact" class="mb-2">{{ note }}</v-alert>
+					<div v-if="canRefit || canSaveResult" class="d-flex flex-wrap align-center justify-end ga-3 mb-2">
+						<template v-if="canRefit">
+							<v-text-field v-model.number="adv.dampingOverride" type="number" step="0.01" density="compact" variant="outlined" hide-details clearable style="max-width: 190px"
+										  :label="$t('plugins.resonanceLab.controls.dampingOverride')">
+								<template #append-inner><HelpTip :text="$t('plugins.resonanceLab.controls.dampingHint')" /></template>
+							</v-text-field>
+							<v-btn size="small" variant="text" @click="refit" prepend-icon="mdi-calculator-variant-outline">{{ $t("plugins.resonanceLab.results.refit") }}</v-btn>
+						</template>
+						<template v-if="canSaveResult">
+							<v-text-field v-model="saveName" density="compact" variant="outlined" hide-details style="max-width: 220px" :label="$t('plugins.resonanceLab.saved.name')" />
+							<v-btn size="small" variant="tonal" @click="saveResult" prepend-icon="mdi-bookmark-plus-outline">{{ $t("plugins.resonanceLab.results.saveResult") }}</v-btn>
+							<v-btn size="small" variant="text" @click="exportImage('view')" prepend-icon="mdi-image-outline">{{ $t("plugins.resonanceLab.results.image") }}</v-btn>
+						</template>
+					</div>
+				</template>
 				<!-- Loading a saved capture: prominent, replaces whatever was on screen (already cleared) -->
 				<div v-if="loadingCapture" class="flex-grow-1 d-flex flex-column align-center justify-center text-medium-emphasis">
 					<v-progress-circular indeterminate size="56" width="4" color="primary" class="mb-4" />
@@ -568,6 +599,7 @@
 									<code>M955 P{{ orientationResult.accelId }} I{{ orientationResult.solution.iParam }}</code>
 								</div>
 								<div v-else class="text-body-2">{{ $t("plugins.resonanceLab.orientation.underdetermined") }}</div>
+								<div v-for="(note, i) in orientationNotes" :key="i" class="text-caption text-warning">{{ note }}</div>
 								<div v-if="orientationResult.solution.conflicts.length" class="text-caption text-warning">
 									{{ $t("plugins.resonanceLab.orientation.conflict", { axes: orientationResult.solution.conflicts.join(", ") }) }}
 								</div>
@@ -598,6 +630,16 @@
 							</div>
 						</v-card-text>
 					</v-card>
+					<div v-if="beltPeakRows.length" class="text-subtitle-2">{{ $t("plugins.resonanceLab.belts.peaksTitle") }}</div>
+					<v-table density="compact" class="mb-2">
+						<thead>
+							<tr><th>{{ $t("plugins.resonanceLab.belts.beltA") }}</th><th>{{ $t("plugins.resonanceLab.belts.beltB") }}</th><th>{{ $t("plugins.resonanceLab.belts.gap") }}</th></tr>
+						</thead>
+						<tbody>
+							<tr v-for="(row, i) in beltPeakRows" :key="i"><td>{{ row.a }}</td><td>{{ row.b }}</td><td>{{ row.gap }}</td></tr>
+						</tbody>
+					</v-table>
+					<div v-for="(note, i) in beltImbalanceNotes" :key="`imb${i}`" class="text-body-2 text-medium-emphasis mb-1">{{ note }}</div>
 					<div style="flex: 1 1 0; min-height: 420px">
 						<LineChart :labels="beltChart.labels" :series="beltChart.series"
 								   x-title="Frequency (Hz)" y-title="Vibration" />
@@ -763,6 +805,39 @@
 				</div>
 			</div>
 		</div>
+
+		<v-dialog v-model="savedDialog" max-width="900" scrollable>
+			<v-card>
+				<v-card-title class="d-flex align-center">
+					<v-icon class="me-2">mdi-bookmark-multiple-outline</v-icon>{{ $t("plugins.resonanceLab.saved.title") }}
+				</v-card-title>
+				<v-card-text style="max-height: 75vh">
+					<div v-if="savedResults.length === 0" class="text-medium-emphasis">{{ $t("plugins.resonanceLab.saved.empty") }}</div>
+					<div v-else class="text-caption text-medium-emphasis mb-2">{{ $t("plugins.resonanceLab.saved.hint") }}</div>
+					<div v-for="item in savedResults" :key="item.id" class="d-flex align-center ga-2 py-1">
+						<v-btn size="small" variant="text" :color="comparePicks.includes(item.id) ? 'primary' : undefined" @click="togglePick(item.id)">
+							<v-icon start>{{ comparePicks.includes(item.id) ? "mdi-checkbox-marked" : "mdi-checkbox-blank-outline" }}</v-icon>{{ item.name }}
+						</v-btn>
+						<span class="text-caption text-medium-emphasis">{{ new Date(item.when).toLocaleString() }}</span>
+						<v-spacer />
+						<v-btn icon="mdi-delete-outline" variant="text" size="small" :title="$t('plugins.resonanceLab.saved.delete')" @click="deleteSaved(item.id)"></v-btn>
+					</div>
+					<v-alert v-if="comparisonMismatch" type="warning" variant="tonal" density="compact" class="mt-2">{{ $t("plugins.resonanceLab.saved.mismatch") }}</v-alert>
+					<template v-if="comparison">
+						<div style="height: 420px" class="mt-3">
+							<LineChart :labels="comparison.labels" :series="comparison.series.map((s, i) => ({ ...s, color: ['#2196f3', '#ff9800', '#4caf50', '#9c27b0', '#00bcd4', '#e91e63'][i % 6] }))"
+									   :x-title="comparison.xTitle" :y-title="comparison.yTitle" />
+						</div>
+						<div v-for="(note, i) in comparison.notes" :key="i" class="text-caption">{{ note }}</div>
+					</template>
+				</v-card-text>
+				<v-card-actions>
+					<v-btn variant="text" :disabled="!comparison" @click="exportImage('saved')" prepend-icon="mdi-image-outline">{{ $t("plugins.resonanceLab.results.image") }}</v-btn>
+					<v-spacer />
+					<v-btn variant="text" @click="savedDialog = false">{{ $t("plugins.resonanceLab.saved.close") }}</v-btn>
+				</v-card-actions>
+			</v-card>
+		</v-dialog>
 
 		<!-- Interpretation help -->
 		<v-dialog v-model="helpDialog" max-width="640" scrollable>
@@ -1005,6 +1080,30 @@ const {
 	restartAfterMigration,
 	closeMigrationDialog,
 	model,
+	setAxisAccel,
+	axisAccelRows,
+	accelChoices,
+	positionModeItems,
+	isCoreKinematics,
+	canRefit,
+	refit,
+	searchLimitWarning,
+	healthWarnings,
+	orientationNotes,
+	positionNotes,
+	beltPeakRows,
+	beltImbalanceNotes,
+	savedResults,
+	savedDialog,
+	saveName,
+	comparePicks,
+	togglePick,
+	saveResult,
+	canSaveResult,
+	deleteSaved,
+	comparison,
+	comparisonMismatch,
+	exportImage,
 } = useResonanceLab(createHost());
 </script>
 

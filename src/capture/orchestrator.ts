@@ -563,49 +563,6 @@ export async function runFixedExcitation(io: MachineIO, options: SweepCaptureOpt
 	return { csvPath, program, accelId: options.accelerometer.id, runsBefore, progPath };
 }
 
-export interface SpeedPointCaptureOptions {
-	accelerometer: AccelerometerRef;
-	axis: string;
-	center: number;
-	/** Travel speed for this point (mm/s). */
-	speed: number;
-	/** Half-span of the constant-speed pass (mm). */
-	span?: number;
-	expectedSampleRate?: number;
-	/** See SweepCaptureOptions.activationCode. */
-	activationCode?: string;
-	/** See SweepCaptureOptions.activationSlot. */
-	activationSlot?: number;
-}
-
-/**
- * Record one vibration-profile point: a constant-speed out-and-back pass on the axis at `speed`,
- * recorded throughout. Call once per speed step and feed the CSVs to buildVibrationProfile.
- */
-export async function runSpeedPointCapture(io: MachineIO, options: SpeedPointCaptureOptions): Promise<CaptureRun> {
-	const axis = options.axis.toUpperCase();
-	const span = options.span ?? 60;
-	const f = Math.max(60, Math.round(options.speed * 60)); // mm/s -> mm/min
-	const name = captureName(`speed${Math.round(options.speed)}`, options.axis);
-	const csvPath = `${CAPTURE_DIR}/${name}`;
-	const rate = options.expectedSampleRate ?? 1000;
-	// Out + back at constant speed, plus margin for accel/decel phases.
-	const samples = Math.min(200000, Math.ceil(((4 * span) / options.speed) * rate * 1.3));
-	await sendChecked(io, `G1 ${axis}${options.center - span} F30000 M400`);
-	const runsBefore = await activateAndSnapshotRuns(io, options);
-	const pParam = armParam(options);
-	await sendChecked(io,
-		`M956 ${pParam}S${samples} A0 F"${name}" `
-		+ `G1 ${axis}${options.center + span} F${f} G1 ${axis}${options.center - span} F${f} M400`,
-	);
-	return {
-		csvPath,
-		program: { lines: [], pulses: 2, durationSec: (4 * span) / options.speed, maxExcursion: span },
-		accelId: options.accelerometer.id,
-		runsBefore,
-	};
-}
-
 export interface MotorPointCaptureOptions {
 	accelerometer: AccelerometerRef;
 	move: MotorMove;
@@ -619,6 +576,8 @@ export interface MotorPointCaptureOptions {
 	 * return legs are analysed as two separate windows (see analysisWindow's offsetSec).
 	 */
 	roundTrip?: boolean;
+	/** File name prefix, which the capture browser reads the kind of measurement from. Default "motor<letter>". */
+	kind?: string;
 	/** See SweepCaptureOptions.activationCode. */
 	activationCode?: string;
 	/** See SweepCaptureOptions.activationSlot. */
@@ -628,13 +587,13 @@ export interface MotorPointCaptureOptions {
 /**
  * Record one motor-isolating pass at constant speed: position to the move's start, then arm and
  * execute the pass (or, with `roundTrip`, the pass and back) in one line. No program file is
- * uploaded (the move is short and inline, like runSpeedPointCapture), so there's nothing to clean up
+ * uploaded (the move is short and inline), so there's nothing to clean up
  * afterwards.
  */
 export async function runMotorPointCapture(io: MachineIO, options: MotorPointCaptureOptions): Promise<CaptureRun> {
 	const m = options.move;
 	const travelFeedrate = options.travelFeedrate ?? 30000;
-	const name = captureName(`motor${m.motor.toLowerCase()}${Math.round(m.feedrate / 60)}`, m.axes.join(""));
+	const name = captureName(`${options.kind ?? `motor${m.motor.toLowerCase()}`}${Math.round(m.feedrate / 60)}`, m.axes.join(""));
 	const csvPath = `${CAPTURE_DIR}/${name}`;
 	const rate = options.expectedSampleRate ?? 1000;
 

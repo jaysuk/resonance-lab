@@ -184,12 +184,20 @@ nor object model with it) keeps working unchanged.
 - `pipeline.ts` — the seam from a raw capture to a verdict: parse → PSD → normalise → peaks → shaper
   recommendation (single-axis or, at the page layer, combined across axes).
 - `peaks.ts` — resonance peak detection + damping-ratio estimation from half-power bandwidth
-  (ζ ≈ Δf / 2f₀), used both for display and to refine recommendations.
+  (ζ ≈ Δf / 2f₀), used both for display and to refine recommendations. The 0.5 s window is wide
+  enough to inflate the ratio of a lightly damped resonance, so `pipeline.ts` re-reads it with a 1 s
+  window where the recording is long enough (that figure goes into `M593 S`).
+- `health.ts` — is the recording trustworthy: flat or clipped channel, gravity far from 1 g, a
+  reading that wanders (swept and fixed excitation only), non-numbers.
+- `savedResults.ts` — named results kept in browser storage, and the overlay of two of them.
 - `belts.ts` — belt-pair comparison: shape similarity (Pearson correlation, restricted to wherever
   either belt actually responds — a wide requested band's shared near-zero tails would otherwise
   inflate the score) + energy ratio (whole requested band) decide matched / tension-imbalance /
-  mechanical-mismatch.
-- `vibration.ts` — speed-sweep vibration profile: flags problem feedrates that excite a resonance.
+  mechanical-mismatch. Also pairs the two belts' main peaks and lists the ranges where one belt
+  carries at least twice the other's power.
+- `vibration.ts` — speed-sweep vibration profile: flags problem feedrates that excite a resonance and
+  lists the good ranges. Only the constant-speed stretches of an out-and-back pass are analysed; on
+  core kinematics each motor is measured on its own diagonal and the worse one governs.
 - `axesMap.ts` / `orientation.ts` — accelerometer orientation solver and single-axis dominant-channel
   check (suggests the `M955 I` parameter).
 - `stft.ts` — short-time Fourier transform for the spectrogram view (separates true resonances,

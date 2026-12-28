@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { buildVibrationProfile } from "../src/analysis/vibration";
 import { parseAccelCsv } from "../src/capture/csv";
-import { runSpeedPointCapture, type MachineIO } from "../src/capture/orchestrator";
+import { runMotorPointCapture, type MachineIO } from "../src/capture/orchestrator";
+import { buildMotorMove } from "../src/capture/motorMoves";
 
 /** Capture with broadband vibration of the given amplitude. */
 function noisyCapture(amp: number) {
@@ -15,6 +16,9 @@ function noisyCapture(amp: number) {
 	lines.push("Rate 1000 overflows 0");
 	return parseAccelCsv(lines.join("\n"));
 }
+
+const model = { move: { axes: [{ letter: "X", min: 0, max: 300 }] } };
+const speedMove = buildMotorMove({ motor: "X", label: "X", axes: ["X"], direction: [1], stepFactor: 1, fullStepsPerMm: 1 }, model, 120, 120);
 
 describe("vibration profile", () => {
 	it("flags the loud speed and suggests the quiet ones", () => {
@@ -31,6 +35,29 @@ describe("vibration profile", () => {
 		expect(profile.median).toBeGreaterThan(0);
 	});
 
+	it("takes the worst direction at each speed and keeps both", () => {
+		const profile = buildVibrationProfile([
+			{ speed: 40, capture: noisyCapture(0.2), direction: "A" },
+			{ speed: 40, capture: noisyCapture(1.0), direction: "B" },
+			{ speed: 80, capture: noisyCapture(0.2), direction: "A" },
+			{ speed: 80, capture: noisyCapture(0.2), direction: "B" },
+		]);
+		expect(profile.points.length).toBe(2);
+		expect(profile.directions.map((d) => d.label)).toEqual(["A", "B"]);
+		expect(profile.points[0].energy).toBeCloseTo(profile.directions[1].energies[0]);
+	});
+
+	it("groups neighbouring quiet speeds into ranges", () => {
+		const profile = buildVibrationProfile([
+			{ speed: 20, capture: noisyCapture(0.2) },
+			{ speed: 40, capture: noisyCapture(0.2) },
+			{ speed: 60, capture: noisyCapture(2.0) },
+			{ speed: 80, capture: noisyCapture(0.2) },
+			{ speed: 100, capture: noisyCapture(0.2) },
+		]);
+		expect(profile.goodRanges).toEqual([{ from: 20, to: 40 }, { from: 80, to: 100 }]);
+	});
+
 	it("speed point capture records a constant-speed pass at the right feedrate", async () => {
 		const calls: Array<string> = [];
 		const io: MachineIO = {
@@ -38,7 +65,7 @@ describe("vibration profile", () => {
 			upload: async () => {},
 			download: async () => "",
 		};
-		const run = await runSpeedPointCapture(io, { accelerometer: { id: "0", label: "MB" }, axis: "x", center: 150, speed: 120 });
+		const run = await runMotorPointCapture(io, { accelerometer: { id: "0", label: "MB" }, move: speedMove, roundTrip: true, kind: "speed" });
 		expect(calls[0]).toContain("G1 X90 F30000");
 		expect(calls[1]).toContain("F7200"); // 120 mm/s
 		expect(calls[1]).toContain('F"rlab-speed120-x-');
@@ -56,8 +83,8 @@ describe("vibration profile", () => {
 			download: async () => "",
 			accelRuns: () => { order.push("accelRuns"); return 0; },
 		};
-		await runSpeedPointCapture(io, {
-			accelerometer: { id: "121.0", label: "T0" }, axis: "x", center: 150, speed: 120,
+		await runMotorPointCapture(io, {
+			accelerometer: { id: "121.0", label: "T0" }, move: speedMove, roundTrip: true, kind: "speed",
 			activationCode: 'M955 P0 C"121.i2c.lis" I6',
 		});
 		expect(order[0]).toContain("G1 X"); // positioning move first
@@ -75,8 +102,8 @@ describe("vibration profile", () => {
 			download: async () => "",
 			accelRuns: () => 0,
 		};
-		await runSpeedPointCapture(io, {
-			accelerometer: { id: "121.0", label: "T0" }, axis: "x", center: 150, speed: 120,
+		await runMotorPointCapture(io, {
+			accelerometer: { id: "121.0", label: "T0" }, move: speedMove, roundTrip: true, kind: "speed",
 			activationCode: 'M955 P5 C"121.i2c.lis" I6', activationSlot: 5,
 		});
 		const armLine = order.find((o) => o.includes("M956"))!;

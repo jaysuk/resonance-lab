@@ -23,6 +23,10 @@ export const MIN_FREQ = 5;
 export const MAX_FREQ = 200;
 export const MAX_SHAPER_FREQ = 150;
 export const TEST_DAMPING_RATIOS = [0.075, 0.1, 0.15];
+/** Highest shaper frequency the search can reach, when the measured band goes past MAX_SHAPER_FREQ. */
+export function shaperSearchCeiling(maxFreq: number | undefined): number {
+	return maxFreq === undefined ? MAX_SHAPER_FREQ : Math.min(maxFreq, MAX_FREQ);
+}
 /** "Removed" means reduced 20x below the spectrum's peak. */
 export const VIBRATION_REDUCTION = 20;
 
@@ -43,6 +47,8 @@ export interface ShaperFit {
 	score: number;
 	/** Worst-case shaper response per freq bin (for graphing), aligned with the fit's freqBins. */
 	vals: Float64Array;
+	/** The chosen frequency is the highest one searched, so a better one may lie beyond it. */
+	atSearchLimit: boolean;
 }
 
 export interface RecommendationResult {
@@ -122,10 +128,14 @@ export function estimateSmoothing(shaper: ShaperImpulses, accel = 5000, scv = 5)
 	let offset180 = 0;
 	for (let i = 0; i < A.length; i++) {
 		const dt = T[i] - ts;
-		offset90 += A[i] * (scv + halfAccel * dt) * dt;
+		// The 90deg-corner offset only accumulates over the impulses that land after the shaper's
+		// centroid; summing all of them cancels `scv` out entirely.
+		if (dt >= 0) {
+			offset90 += A[i] * (scv + halfAccel * dt) * dt;
+		}
 		offset180 += A[i] * halfAccel * dt * dt;
 	}
-	offset90 = (Math.abs(offset90) * Math.SQRT2) / sumA;
+	offset90 = (offset90 * Math.SQRT2) / sumA;
 	offset180 /= sumA;
 	return Math.max(offset90, offset180);
 }
@@ -228,11 +238,11 @@ interface Scanned {
  */
 function scanShaper(
 	cfg: ShaperDefinition, bands: Array<Band>, dampingRatio: number, testRatios: Array<number>,
-	minFreq: number, maxFreq: number, scv: number,
+	minFreq: number, maxFreq: number | undefined, scv: number,
 ): number | null {
 	// Capped to the tested band - recommending a frequency the sweep never actually excited would be
 	// extrapolating beyond measured data.
-	const highest = Math.min(MAX_SHAPER_FREQ, maxFreq);
+	const highest = shaperSearchCeiling(maxFreq);
 	const lowest = Math.max(cfg.minFreq, minFreq);
 	if (highest < lowest) {
 		return null;
@@ -308,14 +318,15 @@ export function fitShaper(cfg: ShaperDefinition, freqBins: ArrayLike<number>, ps
 	const scv = options.scv ?? 5;
 
 	const band = prepareBand(freqBins, psd, minFreq, maxFreq);
-	const freq = scanShaper(cfg, [band], dampingRatio, testRatios, minFreq, maxFreq, scv);
+	const freq = scanShaper(cfg, [band], dampingRatio, testRatios, minFreq, options.maxFreq, scv);
 	if (freq === null) {
 		return null;
 	}
 	const shaper = cfg.init(freq, dampingRatio);
 	const smoothing = estimateSmoothing(shaper, 5000, scv);
 	const { vibrations, vals } = evaluateShaper(shaper, band, testRatios);
-	return { name: cfg.name, freq, dampingRatio, vibrations, smoothing, score: scoreOf(smoothing, vibrations), vals };
+	const atSearchLimit = freq >= shaperSearchCeiling(options.maxFreq) - SCAN_STEP;
+	return { name: cfg.name, freq, dampingRatio, vibrations, smoothing, score: scoreOf(smoothing, vibrations), vals, atSearchLimit };
 }
 
 /** Fit every shaper type and pick the recommendation (simpler shapers win unless clearly beaten). */
@@ -385,7 +396,7 @@ function fitShaperCombined(cfg: ShaperDefinition, spectra: Array<AxisSpectrum>, 
 
 	// Each axis keeps its own bins.
 	const bands = spectra.map((s) => prepareBand(s.freqBins, s.psd, minFreq, maxFreq));
-	const freq = scanShaper(cfg, bands, dampingRatio, testRatios, minFreq, maxFreq, scv);
+	const freq = scanShaper(cfg, bands, dampingRatio, testRatios, minFreq, options.maxFreq, scv);
 	if (freq === null) {
 		return null;
 	}
@@ -402,6 +413,7 @@ function fitShaperCombined(cfg: ShaperDefinition, spectra: Array<AxisSpectrum>, 
 		score: scoreOf(smoothing, vibrations),
 		vals: new Float64Array(0), // no combined response curve is drawn; single-axis Inspect has it
 		perAxis,
+		atSearchLimit: freq >= shaperSearchCeiling(options.maxFreq) - SCAN_STEP,
 	};
 }
 
